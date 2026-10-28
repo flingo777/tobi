@@ -11,12 +11,12 @@ This folder is the integrated, final version of the five team modules in this re
 
 | Module | Team | What it does |
 |---|---|---|
-| `gaze/sources.py` | 1 · 26BCB0165 | Webcam capture in a background thread, Tobii (Pro SDK) and mouse input, One Euro smoothing |
-| `gaze/eyes.py` | 2 · 26BCE0341 | MediaPipe face mesh: iris position in each eye, blink (EAR, adapts to the user), head pose |
-| `gaze/calibration.py` | 3 · 26BME0222 | 5/9-point calibration, ridge regression with model selection, held-out accuracy, user profiles |
-| `gaze/dwell.py` | 4 · 26BIT0206 | Dwell timer with blink tolerance and cooldown; `GAZE_ENTER` / `DWELL_PROGRESS` / `GAZE_LEAVE` / `BUTTON_SELECTED` |
+| `gaze/sources.py` | 1 · 26BCB0165 | Webcam 1280×720 at 30 fps in a background thread, Tobii (Pro SDK) and mouse input, feature median filter, One Euro cursor smoothing |
+| `gaze/eyes.py` | 2 · 26BCE0341 | MediaPipe face mesh: iris position against the eye corners, eye openness, blink (EAR, adapts to the user), head pose |
+| `gaze/calibration.py` | 3 · 26BME0222 | 5/9-point calibration, one small linear model per axis chosen by leave-one-dot-out error, held-out accuracy, user profiles |
+| `gaze/dwell.py` | 4 · 26BIT0206 | Dwell timer with blink tolerance, sticky button edges and cooldown; `GAZE_ENTER` / `DWELL_PROGRESS` / `GAZE_LEAVE` / `BUTTON_SELECTED` |
 | `gaze/recorder.py`, `gaze/evaluate.py` | 5 · 26BIT0140 | Session recording, cleaning, accuracy and selection-time metrics, charts, report |
-| `gaze/ui/app.py` | all | One window: home → calibration → board → experiment |
+| `gaze/ui/` | all | One window: home → positioning → calibration → board (live camera behind the words) → experiment |
 
 Team 1 had not posted a module when this was integrated, so `sources.py` was written for it. 26BCB0165 should review it and add the Tobii Eye Tracker 5 code (see Limits).
 
@@ -42,16 +42,19 @@ python run.py --source mouse       # no camera: the mouse plays the gaze (demos,
 python run.py --source tobii       # Tobii Pro SDK tracker (pip install tobii-research)
 python run.py --user U001 --experiment   # straight into calibration + the 3/4/5 s experiment
 python run.py evaluate             # dataset + report from every recorded session
-python -m pytest tests -q          # 26 tests, no camera needed
+python -m pytest tests -q          # 28 tests, no camera needed
 ```
 
 Other options: `--camera 1`, `--points 5`, `--dwell 4`, `--trials 5`, `--windowed`, `--no-speech`.
 
-1. **Home** (operator): type or pick a user ID, choose the dwell time, then **Start board** or **Run experiment**. A returning user's calibration is reused if the screen size is unchanged. **Recalibrate** forces a new one.
-2. **Calibration** (about 25 s, no keys needed): the user follows a dot with their eyes over 9 points, then 4 check points. The result screen shows each dot and where the gaze landed, with the accuracy in pixels. Press Enter to accept or R to repeat.
-3. **Board**: look at a word. The button fills up while the gaze stays on it. When it is full, the word is selected, flashes green and is spoken. Blinks and brief jitter (under 0.25 s) don't reset the timer.
-   - Keys: **3/4/5** dwell time · **C** cursor · **E** experiment · **Esc** home · **F11** fullscreen.
-4. **Experiment**: 3 random targets at each dwell time (3, 4 and 5 s, in random block order). The target is outlined in yellow. A trial ends when a button is selected or after 20 s (timeout). At the end, a summary of accuracy and mean selection time is shown.
+1. **Home** (operator): the live camera shows whether the face is well placed. Type or pick a user ID, choose the dwell time, then **Start board** or **Run experiment**. A returning user's calibration is reused if the screen size is unchanged. **Recalibrate** forces a new one.
+2. **Positioning**: the camera fills the screen with a face guide and tips ("move closer", "face the screen"). Calibration starts by itself after the position has been good for 2 s, or press Space.
+3. **Calibration** (about 30 s, no keys needed): the user follows a dot with their eyes over 9 points, then 4 check points. The result screen shows each dot and where the gaze landed, with the accuracy in pixels on the check dots. Press Enter to accept or R to repeat.
+4. **Board**: the live camera stays visible behind the words, with eye outlines. Look at a word: the button fills up while the gaze stays on it, and when it is full the word is selected, flashes green and is spoken.
+   - Blinks and brief jitter (under 0.3 s) don't reset the timer.
+   - A button keeps the gaze until it moves 40 px past its edge, so wobble at the border doesn't restart the timer.
+   - Keys: **3/4/5** dwell time · **C** cursor · **V** camera on/off · **R** recalibrate · **E** experiment · **Esc** home · **F11** fullscreen.
+5. **Experiment**: 3 random targets at each dwell time (3, 4 and 5 s, in random block order). The target is outlined in yellow. A trial ends when a button is selected or after 20 s (timeout). At the end, a summary of accuracy and mean selection time is shown.
 
 Sit 50–70 cm from the screen with your face lit from the front, and keep the same position after calibrating.
 
@@ -79,12 +82,13 @@ The report gives:
 
 - **One program instead of five.** There is one camera loop, one calibration, one dwell implementation and one data format, where before they were duplicated across folders.
 - **Responsive.** Camera capture and face detection run in a background thread. Before, they ran inside the UI loop, which froze the interface on every frame.
-- **More accurate gaze mapping.**
-  - Before: a linear fit on 9 averaged readings, using iris position only.
-  - Now: every frame per dot, with outliers removed.
-  - Now: head pose and face position are features, so small head movements are compensated.
-  - Now: the model is chosen by leave-one-point-out error.
-  - Now: accuracy is measured on 4 dots that were never used for fitting.
+- **More accurate gaze mapping.** On a real recorded calibration, the error on unseen dots fell from 382 px to 99 px with the new model alone.
+  - Iris position is measured against the eye corners, which barely move, instead of the eyelids.
+  - Eye openness is used for vertical gaze, because the upper lid follows the eye when looking down.
+  - Each dot is summarised by the median of its frames, after removing outliers.
+  - Each axis gets its own small linear model. Its inputs (iris, openness, head pitch/yaw, face position) are chosen by leave-one-dot-out error, and the simplest model wins when results are close.
+  - Accuracy is measured on 4 check dots the model never saw, and the final model then also learns from them.
+- **30 fps.** The camera was dropping to 15 fps in dim light (`exposure_dynamic_framerate`, now switched off on Linux) and with a 1-frame buffer, now removed.
 - **Hands-free calibration.** The dots advance automatically. The old version needed SPACE for every dot, which the target users can't press.
 - **Smoother cursor.** A One Euro filter replaces the plain average: it smooths while the gaze is still and keeps up when it jumps (about 70 ms to reach a new target).
 - **Experiment.** Trials now time out, so a failed trial is recorded instead of hanging. Each trial records its expected target, which the dataset needs to label success.
@@ -92,6 +96,6 @@ The report gives:
 
 ## Limits
 
-- **Webcam accuracy.** Expect roughly 50–150 px with good light and a still head. That is enough for the 3×3 board, not for small targets. The calibration screen reports the number every time.
+- **Webcam accuracy.** Expect roughly 50–150 px with good light and a still head. If the cursor drifts later (head moved, different seat), press **R** on the board to recalibrate. That is enough for the 3×3 board, not for small targets. The calibration screen reports the number every time.
 - **Tobii Eye Tracker 5.** This is a consumer device, and the Tobii Pro SDK (`tobii-research`) does not support it. It needs the Tobii Stream Engine / Game Integration API (Windows), which would go into `TobiiSource` in `sources.py` with the same `poll()` interface. Tobii Pro trackers work as is.
 - **Speech.** Uses the operating system's voice: Windows SAPI, macOS `say`, or Linux `spd-say` / `espeak`. Batch 2's text-to-speech module can replace `gaze/speech.py`.

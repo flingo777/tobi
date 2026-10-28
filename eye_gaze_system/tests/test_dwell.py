@@ -81,3 +81,9 @@ def test_borders_are_inside():
 def test_dwell_must_be_positive():
     with pytest.raises(ValueError):
         DwellDetector(B, 0)
+
+
+def test_sticky_edge_keeps_the_dwell_going():
+    jitter = [(i * 0.03, 105 if i % 4 < 2 else 95, 50) for i in range(110)]  # wobbles 5 px past the edge
+    assert (BUTTON_SELECTED, "WATER") in run(DwellDetector(B, 3, grace_s=0.0, stick_px=20), jitter)
+    assert (BUTTON_SELECTED, "WATER") not in run(DwellDetector(B, 3, grace_s=0.0, stick_px=0), jitter)

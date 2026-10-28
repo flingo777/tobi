@@ -12,17 +12,18 @@ Euro filter steadies the cursor without adding lag.
 
 from __future__ import annotations
 
-import base64
 import math
+import shutil
+import subprocess
+import sys
 import threading
 import time
 from collections import deque
 
 import cv2
+import numpy as np
 
 from .config import GazeSample
-
-PREVIEW_SIZE = (200, 150)
 
 
 class OneEuroFilter:
@@ -56,16 +57,14 @@ class OneEuroFilter:
 class GazeSource:
     needs_calibration = False
     status = "ready"
+    frame = None  # (BGR image, landmarks, frame number) for sources with a camera
+    last_raw: dict = {}
 
     def set_mapping(self, model, screen: tuple[int, int]) -> None:
         self.model, self.screen = model, screen
 
     def poll(self) -> list[GazeSample]:
         raise NotImplementedError
-
-    def preview_png(self) -> str | None:
-        """Small camera picture (base64 PNG) for the operator, if the source has one."""
-        return None
 
     def close(self) -> None:
         pass
@@ -85,34 +84,49 @@ class MouseSource(GazeSource):
         return [GazeSample(time.time(), x, y, face=True, valid=self.pos is not None)]
 
 
+def _fixed_frame_rate(camera: int) -> None:
+    """Linux/UVC: stop the camera from dropping to 15 fps in dim light (exposure_dynamic_framerate)."""
+    if sys.platform.startswith("linux") and shutil.which("v4l2-ctl"):
+        subprocess.run(["v4l2-ctl", "-d", f"/dev/video{camera}", "-c", "exposure_dynamic_framerate=0"],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+
+
 class WebcamSource(GazeSource):
     needs_calibration = True
+    MEDIAN_FRAMES = 5  # features are median-filtered over this many frames (removes blink/landmark spikes)
 
-    def __init__(self, camera: int = 0, size: tuple[int, int] = (640, 480)):
+    def __init__(self, camera: int = 0, size: tuple[int, int] = (1280, 720)):
         from .eyes import EyeTracker  # MediaPipe loads only when the webcam is used
 
+        _fixed_frame_rate(camera)
         self.cap = cv2.VideoCapture(camera)
         if not self.cap.isOpened():
             raise RuntimeError(f"Could not open webcam {camera}. Close other apps using the camera "
                                "or try another index with --camera 1.")
-        self.cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+        self.cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))  # HD at 30 fps needs MJPG
         self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, size[0])
         self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, size[1])
-        self.cap.set(cv2.CAP_PROP_FPS, 30)
-        self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        self.cap.set(cv2.CAP_PROP_FPS, 30)  # (don't shrink the buffer: with 1 buffer V4L2 drops every other frame)
         self.tracker = EyeTracker()
         self.model, self.screen = None, (1, 1)
         self.status, self.fps = "starting camera", 0.0
+        self.frame = None          # latest (BGR image, landmarks or None, frame number) for display
+        self.last_raw: dict = {}   # latest face measurements, for the positioning guide
+        self._recent: deque = deque(maxlen=self.MEDIAN_FRAMES)
         self._fx, self._fy = OneEuroFilter(), OneEuroFilter()
         self._samples: deque[GazeSample] = deque(maxlen=1000)
         self._lock = threading.Lock()
-        self._preview: str | None = None
         self._running = True
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
 
+    def set_mapping(self, model, screen: tuple[int, int]) -> None:
+        super().set_mapping(model, screen)
+        self._fx.reset()
+        self._fy.reset()
+
     def _run(self) -> None:
-        frames, fps_t0, failures = 0, time.time(), 0
+        frames, fps_t0, failures, n = 0, time.time(), 0, 0
         while self._running:
             ok, frame = self.cap.read()
             t = time.time()
@@ -121,12 +135,20 @@ class WebcamSource(GazeSource):
                 self.status = "camera error"
                 time.sleep(0.05 if failures < 40 else 0.5)
                 continue
-            failures = 0
+            failures, n = 0, n + 1
             r = self.tracker.process(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+            self.frame, self.last_raw = (frame, r["points"], n), r["raw"]
+
+            features = None
+            if r["valid"]:
+                self._recent.append(r["features"])
+                features = tuple(np.median(np.array(self._recent), axis=0))
+            elif not r["face"]:
+                self._recent.clear()
             x = y = None
             model = self.model
-            if r["valid"] and model is not None:
-                px, py = model.predict(r["features"])[0]
+            if features is not None and model is not None:
+                px, py = model.predict(features)[0]
                 w, h = self.screen
                 x = self._fx(min(max(float(px), 0.0), w - 1.0), t)
                 y = self._fy(min(max(float(py), 0.0), h - 1.0), t)
@@ -134,38 +156,19 @@ class WebcamSource(GazeSource):
                 self._fx.reset()
                 self._fy.reset()
             with self._lock:
-                self._samples.append(GazeSample(t, x, y, r["face"], r["blink"], r["valid"], r["features"], r["raw"]))
+                self._samples.append(GazeSample(t, x, y, r["face"], r["blink"], r["valid"], features, r["raw"]))
 
             self.status = ("tracking" if r["valid"] else "eyes closed" if r["blink"]
                            else "eyes not found" if r["face"] else "no face - look at the screen")
             frames += 1
             if t - fps_t0 >= 1.0:
                 self.fps, frames, fps_t0 = frames / (t - fps_t0), 0, t
-            if frames % 3 == 0:
-                self._make_preview(frame)
-
-    def _make_preview(self, frame) -> None:
-        img = frame.copy()
-        pts = self.tracker.points
-        if pts is not None:
-            from .eyes import EYE_OUTLINE, IRIS_CENTRES
-            for i in EYE_OUTLINE:
-                cv2.circle(img, (int(pts[i][0]), int(pts[i][1])), 2, (255, 200, 0), -1)
-            for i in IRIS_CENTRES:
-                cv2.circle(img, (int(pts[i][0]), int(pts[i][1])), 3, (0, 255, 0), -1)
-        img = cv2.resize(cv2.flip(img, 1), PREVIEW_SIZE)
-        ok, png = cv2.imencode(".png", img)
-        if ok:
-            self._preview = base64.b64encode(png.tobytes()).decode("ascii")
 
     def poll(self) -> list[GazeSample]:
         with self._lock:
             samples = list(self._samples)
             self._samples.clear()
         return samples
-
-    def preview_png(self) -> str | None:
-        return self._preview
 
     def close(self) -> None:
         self._running = False
@@ -224,7 +227,7 @@ class TobiiSource(GazeSource):
         self.tracker.unsubscribe_from(self._tr.EYETRACKER_GAZE_DATA, self._on_gaze)
 
 
-def open_source(name: str, camera: int = 0, size: tuple[int, int] = (640, 480)) -> GazeSource:
+def open_source(name: str, camera: int = 0, size: tuple[int, int] = (1280, 720)) -> GazeSource:
     if name == "webcam":
         return WebcamSource(camera, size)
     if name == "tobii":

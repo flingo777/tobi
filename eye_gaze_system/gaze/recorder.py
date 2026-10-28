@@ -20,7 +20,7 @@ from pathlib import Path
 from .config import SESSION_DIR, GazeSample
 from .dwell import BUTTON_SELECTED, GAZE_ENTER, GAZE_LEAVE, DwellEvent
 
-RAW_COLUMNS = ["iris_x", "iris_y", "ear", "yaw", "pitch", "roll", "face_x", "face_y", "face_scale",
+RAW_COLUMNS = ["iris_x", "iris_y", "open", "ear", "yaw", "pitch", "roll", "face_x", "face_y", "face_scale",
                "tobii_x", "tobii_y"]
 SAMPLE_COLUMNS = ["t", "phase", "target", "x", "y", "face", "blink", "valid", *RAW_COLUMNS]
 ATTEMPT_COLUMNS = ["user_id", "session_id", "source", "timestamp", "mode", "trial", "dwell_s",

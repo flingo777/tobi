@@ -1,11 +1,11 @@
 """The single application window: home -> calibration -> communication board -> experiment.
 
-Home screen (operator, mouse/keyboard): choose or type a user, pick the dwell
-time, start the board or the experiment. Everything after that is driven by
-gaze alone. Calibration advances by itself, and the board selects by dwell.
+Home (operator, mouse/keyboard): choose or type a user, pick the dwell time,
+start the board or the experiment. Everything after that is driven by gaze
+alone: calibration starts once the face is well placed and advances by itself,
+and the board selects by dwell. The live camera stays visible behind the board.
 
-Keys: Esc = back / quit, 3/4/5 = dwell time, C = cursor on/off, E = experiment,
-F11 = fullscreen.
+Keys: Esc back/quit · 3/4/5 dwell · C cursor · V camera · R recalibrate · E experiment · F11 fullscreen
 """
 
 from __future__ import annotations
@@ -25,9 +25,10 @@ from ..dwell import BUTTON_SELECTED, DWELL_PROGRESS, GAZE_ENTER, GAZE_LEAVE, Dwe
 from ..recorder import SessionRecorder
 from ..sources import GazeSource, MouseSource
 from ..speech import say
+from .camera_layer import CameraLayer
 
-BG, CARD, CARD_ON, LINE = "#11111b", "#1e1e2e", "#2a2b3d", "#45475a"
-TEXT, MUTED, ACCENT, OK, TARGET, WARN = "#e6e6f0", "#9399b2", "#89b4fa", "#a6e3a1", "#f9e2af", "#f38ba8"
+BG, PANEL, LINE = "#0e0f17", "#161825", "#5b5f7a"
+TEXT, MUTED, ACCENT, OK, TARGET, WARN = "#f2f3fa", "#a9adc6", "#7aa7ff", "#7ee0a1", "#ffd479", "#ff8fa3"
 FONT = "Helvetica"
 USER_RE = re.compile(r"^[A-Za-z0-9_-]{1,20}$")
 
@@ -42,10 +43,10 @@ class App:
         self.root.attributes("-fullscreen", settings.fullscreen)
         self.canvas = tk.Canvas(self.root, bg=BG, highlightthickness=0)
         self.canvas.pack(fill="both", expand=True)
+        self.camera = CameraLayer(self.canvas, source, BG)
+        self.camera.show_camera = settings.show_camera
         self.screen = None
         self.recorder: SessionRecorder | None = None
-        self._preview_img = None
-        self._last_preview = 0.0
 
         self.canvas.bind("<Motion>", self._on_motion)
         self.root.bind("<Key>", lambda e: self.screen and self.screen.on_key(e))
@@ -65,6 +66,7 @@ class App:
         if self.screen:
             self.screen.close()
         self.canvas.delete("all")
+        self.camera.reset()
         self.screen = screen_cls(self, **kwargs)
 
     def _on_motion(self, e) -> None:
@@ -76,19 +78,10 @@ class App:
         if self.screen:
             self.screen.on_samples(samples)
             self.screen.update(time.time())
+            self.camera.render(self.screen.tints())
         if self.recorder:
             self.recorder.flush()
-        self.root.after(16, self._tick)
-
-    def camera_preview(self) -> tk.PhotoImage | None:
-        """Latest camera thumbnail (refreshed ~8 times per second), or None."""
-        now = time.time()
-        if now - self._last_preview > 0.12:
-            png = self.source.preview_png()
-            if png:
-                self._preview_img = tk.PhotoImage(data=png)
-            self._last_preview = now
-        return self._preview_img
+        self.root.after(12, self._tick)
 
     def start_session(self, user_id: str) -> SessionRecorder:
         self.end_session()
@@ -113,8 +106,18 @@ class App:
 
     # drawing helpers
 
-    def text(self, x, y, s, size=18, color=TEXT, weight="normal", **kw):
+    def text(self, x, y, s, size=18, color=TEXT, weight="normal", shadow=False, **kw):
+        """Canvas text; with shadow=True a dark copy behind it keeps it readable over the camera."""
+        if shadow:
+            self.canvas.create_text(x + 2, y + 2, text=s, fill="#000000", font=(FONT, size, weight), **kw)
         return self.canvas.create_text(x, y, text=s, fill=color, font=(FONT, size, weight), **kw)
+
+    def rounded(self, x0, y0, x1, y1, r=18, **kw):
+        """Rounded rectangle (outline only unless fill= is given)."""
+        pts = [x0 + r, y0, x1 - r, y0, x1, y0, x1, y0 + r, x1, y1 - r, x1, y1, x1 - r, y1, x0 + r, y1,
+               x0, y1, x0, y1 - r, x0, y0 + r, x0, y0]
+        kw.setdefault("fill", "")
+        return self.canvas.create_polygon(pts, smooth=True, **kw)
 
 
 class Screen:
@@ -127,6 +130,9 @@ class Screen:
     def update(self, now: float) -> None:
         pass
 
+    def tints(self) -> list:
+        return []
+
     def on_key(self, e) -> None:
         pass
 
@@ -135,6 +141,22 @@ class Screen:
 
     def close(self) -> None:
         pass
+
+
+def face_advice(raw: dict) -> tuple[str, bool]:
+    """Positioning feedback from the latest face measurements: (message, good?)."""
+    if not raw:
+        return "Looking for your face… sit in front of the camera", False
+    scale = raw.get("face_scale", 0)
+    if scale < 0.06:
+        return "Move a little closer", False
+    if scale > 0.17:
+        return "Move back a little", False
+    if not (0.3 < raw.get("face_x", 0.5) < 0.7 and 0.25 < raw.get("face_y", 0.5) < 0.7):
+        return "Move your face to the middle of the picture", False
+    if abs(raw.get("yaw", 0)) > 15 or abs(raw.get("pitch", 0)) > 20:
+        return "Face the screen straight on", False
+    return "Good position", True
 
 
 # Home
@@ -146,8 +168,8 @@ class HomeScreen(Screen):
         self.app.end_session()
         self.user = tk.StringVar(value=app.settings.user or self._next_user())
         self.dwell = tk.DoubleVar(value=app.settings.dwell_s)
-        self.message = ""
         self.widgets: list[tk.Widget] = []
+        self.app.camera.dim, self.app.camera.eyes = 0.55, True
         self.draw()
 
     @staticmethod
@@ -157,8 +179,9 @@ class HomeScreen(Screen):
 
     def _button(self, text, cmd, primary=False):
         b = tk.Button(self.c, text=text, command=cmd, font=(FONT, 14, "bold" if primary else "normal"),
-                      bg=ACCENT if primary else CARD_ON, fg=BG if primary else TEXT, activebackground=OK,
-                      relief="flat", padx=18, pady=10, cursor="hand2", highlightthickness=0, bd=0)
+                      bg=ACCENT if primary else "#262a3d", fg=BG if primary else TEXT,
+                      activebackground=OK, activeforeground=BG, relief="flat", padx=20, pady=11,
+                      cursor="hand2", highlightthickness=0, bd=0)
         self.widgets.append(b)
         return b
 
@@ -167,61 +190,69 @@ class HomeScreen(Screen):
             wdg.destroy()
         self.widgets.clear()
         self.c.delete("all")
+        self.app.camera.reset()
         w, h = self.app.size()
-        x0 = max(60, w // 2 - 420)
-        self.app.text(x0, 80, "Eye-Gaze Communication", 34, weight="bold", anchor="w")
-        self.app.text(x0, 126, "Batch 1 · look at a word for a few seconds to say it", 15, MUTED, anchor="w")
+        self.panel = (0, 0, min(640, int(w * 0.5)), h)
+        x0 = 56
+        self.app.text(x0, 90, "Eye-Gaze", 40, weight="bold", anchor="w")
+        self.app.text(x0, 140, "Communication", 40, ACCENT, "bold", anchor="w")
+        self.app.text(x0, 190, "Look at a word and hold your gaze to say it.", 15, MUTED, anchor="w")
 
-        y = 190
-        self.app.text(x0, y, "User", 15, MUTED, anchor="w")
-        entry = tk.Entry(self.c, textvariable=self.user, font=(FONT, 18), width=12, bg=CARD, fg=TEXT,
-                         insertbackground=TEXT, relief="flat", highlightthickness=1,
-                         highlightcolor=ACCENT, highlightbackground=LINE)
+        y = 260
+        self.app.text(x0, y, "USER", 11, MUTED, "bold", anchor="w")
+        entry = tk.Entry(self.c, textvariable=self.user, font=(FONT, 20), width=14, bg="#1d2031", fg=TEXT,
+                         insertbackground=TEXT, relief="flat", highlightthickness=2,
+                         highlightcolor=ACCENT, highlightbackground="#2b2f45")
         self.widgets.append(entry)
-        self.c.create_window(x0 + 90, y, window=entry, anchor="w")
+        self.c.create_window(x0, y + 38, window=entry, anchor="w")
         entry.focus_set()
 
         users = cal.list_users()
+        y += 80
         if users:
-            self.app.text(x0, y + 50, "Saved users", 13, MUTED, anchor="w")
-            for i, uid in enumerate(users[:12]):
+            for i, uid in enumerate(users[:8]):
                 p = cal.Profile.load(uid)
-                label = f"{uid}  ·  {p.accuracy_px:.0f} px" if p else uid
-                b = tk.Button(self.c, text=label, command=lambda u=uid: self.user.set(u), font=(FONT, 12),
-                              bg=CARD, fg=TEXT, relief="flat", padx=10, pady=4, cursor="hand2",
-                              highlightthickness=0, bd=0, activebackground=CARD_ON)
+                label = f"{uid} · {p.accuracy_px:.0f} px" if p else f"{uid} · recalibrate"
+                b = tk.Button(self.c, text=label, command=lambda u=uid: self.user.set(u), font=(FONT, 11),
+                              bg="#1d2031", fg=MUTED, relief="flat", padx=10, pady=5, cursor="hand2",
+                              highlightthickness=0, bd=0, activebackground="#2b2f45", activeforeground=TEXT)
                 self.widgets.append(b)
-                self.c.create_window(x0 + (i % 4) * 190, y + 85 + (i // 4) * 40, window=b, anchor="w")
-            y += 85 + ((min(len(users), 12) - 1) // 4) * 40 + 30
-        else:
-            y += 40
+                self.c.create_window(x0 + (i % 3) * 170, y + 6 + (i // 3) * 38, window=b, anchor="w")
+            y += 6 + ((min(len(users), 8) - 1) // 3) * 38 + 40
 
-        y += 40
-        self.app.text(x0, y, "Dwell time", 15, MUTED, anchor="w")
+        y += 20
+        self.app.text(x0, y, "DWELL TIME", 11, MUTED, "bold", anchor="w")
         for i, d in enumerate(DWELL_SETTINGS):
-            r = tk.Radiobutton(self.c, text=f"{d:g} s", variable=self.dwell, value=d, font=(FONT, 14),
-                               bg=BG, fg=TEXT, selectcolor=CARD_ON, activebackground=BG,
+            r = tk.Radiobutton(self.c, text=f"  {d:g} s  ", variable=self.dwell, value=d, font=(FONT, 15),
+                               bg="#1d2031", fg=TEXT, selectcolor="#3a4466", activebackground="#2b2f45",
                                activeforeground=TEXT, highlightthickness=0, indicatoron=False,
-                               padx=14, pady=6, relief="flat", bd=0)
+                               padx=12, pady=8, relief="flat", bd=0, cursor="hand2")
             self.widgets.append(r)
-            self.c.create_window(x0 + 130 + i * 80, y, window=r, anchor="w")
+            self.c.create_window(x0 + i * 100, y + 40, window=r, anchor="w")
 
-        y += 70
-        buttons = [("Start board", lambda: self.start(False), True),
-                   ("Run experiment", lambda: self.start(True), False)]
+        y += 115
+        rows = [[("Start board", lambda: self.start(False), True),
+                 ("Run experiment", lambda: self.start(True), False)]]
+        second = [("Quit", self.app.quit, False)]
         if self.app.source.needs_calibration:
-            buttons.append(("Recalibrate", lambda: self.start(False, force=True), False))
-        buttons.append(("Quit", self.app.quit, False))
-        bx = x0
-        for text, cmd, primary in buttons:
-            b = self._button(text, cmd, primary)
-            self.c.create_window(bx, y, window=b, anchor="w")
-            bx += b.winfo_reqwidth() + 14
+            second.insert(0, ("Recalibrate", lambda: self.start(False, force=True), False))
+        rows.append(second)
+        for row in rows:
+            bx = x0
+            for text, cmd, primary in row:
+                b = self._button(text, cmd, primary)
+                self.c.create_window(bx, y, window=b, anchor="w")
+                bx += b.winfo_reqwidth() + 12
+            y += 62
 
-        self.msg_item = self.app.text(x0, y + 60, self.message, 14, WARN, anchor="w")
-        self.status_item = self.app.text(x0, h - 40, "", 13, MUTED, anchor="w")
-        self.preview_item = self.c.create_image(w - 30, h - 30, anchor="se")
-        self.app.text(w - 30, 30, "Enter = start · Esc = quit · F11 = fullscreen", 12, MUTED, anchor="ne")
+        self.msg_item = self.app.text(x0, y + 10, "", 14, WARN, anchor="w")
+        self.status_item = self.app.text(x0, h - 70, "", 14, TEXT, anchor="w")
+        self.substatus_item = self.app.text(x0, h - 42, "", 12, MUTED, anchor="w")
+        self.app.text(w - 30, h - 30, "Enter start · Esc quit · F11 fullscreen", 12, MUTED, anchor="se", shadow=True)
+
+    def tints(self):
+        x0, y0, x1, y1 = self.panel
+        return [(x0, y0, x1, y1, BG, 0.82)]
 
     def start(self, experiment: bool, force: bool = False) -> None:
         uid = self.user.get().strip()
@@ -233,11 +264,13 @@ class HomeScreen(Screen):
 
     def update(self, now: float) -> None:
         s = self.app.source
-        fps = f" · {s.fps:.0f} fps" if getattr(s, "fps", 0) else ""
-        self.c.itemconfig(self.status_item, text=f"Input: {self.app.settings.source} · {s.status}{fps}")
-        img = self.app.camera_preview()
-        if img is not None:
-            self.c.itemconfig(self.preview_item, image=img)
+        if s.needs_calibration:
+            advice, good = face_advice(s.last_raw)  # last_raw is empty while no face is found
+            self.c.itemconfig(self.status_item, text=("● " if good else "○ ") + advice, fill=OK if good else WARN)
+            self.c.itemconfig(self.substatus_item, text=f"Camera {s.fps:.0f} fps · {s.status}")
+        else:
+            self.c.itemconfig(self.status_item, text=f"Input: {self.app.settings.source}", fill=TEXT)
+            self.c.itemconfig(self.substatus_item, text=s.status)
 
     def on_key(self, e) -> None:
         if e.keysym == "Return":
@@ -274,7 +307,7 @@ def start(app: App, uid: str, experiment: bool, force: bool = False) -> None:
 
 
 class CalibrationScreen(Screen):
-    """Shows each dot, waits for the eyes to land, collects features, then fits and validates."""
+    """Positioning guide, then dots (calibration + check dots), then fit, validate and refit."""
 
     def __init__(self, app: App, user_id: str, then):
         super().__init__(app)
@@ -285,110 +318,146 @@ class CalibrationScreen(Screen):
                       + [("validation", p) for p in cal.validation_points(w, h)[:s.validation_points]])
         self.done: dict[str, list] = {"calibration": [], "validation": []}
         self.i, self.retries, self.samples = 0, 0, []
-        self.state, self.t0 = "intro", time.time()
+        self.state, self.t0, self.good_since = "position", time.time(), None
         self.result = None
         self.app.source.set_mapping(None, (w, h))
-        self._draw_intro()
+        self.app.camera.dim, self.app.camera.eyes = 0.8, True
+        self._draw_position()
 
-    def _draw_intro(self) -> None:
+    # 1. positioning
+
+    def _draw_position(self) -> None:
         w, h = self.app.size()
-        self.c.delete("all")
-        self.app.text(w / 2, h / 2 - 60, f"Calibration for {self.user_id}", 30, weight="bold")
-        self.app.text(w / 2, h / 2, "Keep your head still and follow the dot with your eyes.", 20)
-        secs = len(self.queue) * (self.app.settings.settle_s + self.app.settings.capture_s)
-        self.app.text(w / 2, h / 2 + 40, f"{len(self.queue)} dots, about {secs:.0f} seconds.", 16, MUTED)
-        self.countdown = self.app.text(w / 2, h / 2 + 110, "", 22, ACCENT)
-        self.status = self.app.text(w / 2, h - 40, "", 14, MUTED)
+        self.app.text(w / 2, 70, f"Calibration · {self.user_id}", 26, weight="bold", shadow=True)
+        self.app.text(w / 2, 112, "Sit about an arm's length away, face the screen, keep your head still.",
+                      16, TEXT, shadow=True)
+        rx, ry = h * 0.2, h * 0.27
+        self.guide = self.c.create_oval(w / 2 - rx, h / 2 - ry, w / 2 + rx, h / 2 + ry, outline=MUTED,
+                                        width=3, dash=(10, 8))
+        self.advice = self.app.text(w / 2, h - 120, "", 24, TEXT, "bold", shadow=True)
+        self.hint = self.app.text(w / 2, h - 75, "Starts by itself when your position is good · Space = start now",
+                                  14, MUTED, shadow=True)
+
+    def tints(self):
+        w, h = self.app.size()
+        if self.state == "position":
+            return [(0, 0, w, 140, BG, 0.6), (0, h - 160, w, h, BG, 0.6)]
+        return []
 
     def update(self, now: float) -> None:
-        s = self.app.settings
-        if self.state == "intro":
-            left = 3.0 - (now - self.t0)
-            self.c.itemconfig(self.countdown, text=f"Starting in {math.ceil(max(left, 0))}")
-            self.c.itemconfig(self.status, text=f"Camera: {self.app.source.status}")
-            if left <= 0:
-                self._next_point(now)
+        if self.state == "position":
+            advice, good = face_advice(self.app.source.last_raw)
+            if good:
+                self.good_since = self.good_since or now
+                left = 2.0 - (now - self.good_since)
+                advice = f"Good, hold still… {math.ceil(max(left, 0))}"
+                if left <= 0:
+                    self._begin_dots(now)
+                    return
+            else:
+                self.good_since = None
+            self.c.itemconfig(self.advice, text=advice, fill=OK if good else WARN)
+            self.c.itemconfig(self.guide, outline=OK if good else MUTED)
         elif self.state == "point":
+            s = self.app.settings
             phase, (x, y) = self.queue[self.i]
             el = now - self.t0
             k = min(el / s.settle_s, 1.0)
-            r = 36 - 24 * k + (2 * np.sin(el * 12) if k >= 1 else 0)
+            r = 40 - 28 * k + (2 * math.sin(el * 10) if k >= 1 else 0)
             self.c.coords(self.ring, x - r, y - r, x + r, y + r)
             self.c.itemconfig(self.ring, outline=OK if el >= s.settle_s else ACCENT)
-            self.c.itemconfig(self.status, text=f"Camera: {self.app.source.status}")
             if el >= s.settle_s + s.capture_s:
                 self._finish_point(now)
 
+    # 2. dots
+
+    def _begin_dots(self, now: float) -> None:
+        self.app.camera.show_camera = False  # plain background: nothing to distract from the dot
+        self._next_point(now)
+
     def _next_point(self, now: float) -> None:
         self.c.delete("all")
+        self.app.camera.reset()
         w, h = self.app.size()
         if self.i >= len(self.queue):
             self._fit()
             return
         phase, (x, y) = self.queue[self.i]
         n_cal = sum(1 for p, _ in self.queue if p == "calibration")
-        label = (f"Point {self.i + 1} of {n_cal}" if phase == "calibration"
-                 else f"Checking accuracy {self.i - n_cal + 1} of {len(self.queue) - n_cal}")
-        self.app.text(w / 2, 40, label, 16, MUTED)
-        self.status = self.app.text(w / 2, h - 40, "", 14, MUTED)
-        self.ring = self.c.create_oval(x - 36, y - 36, x + 36, y + 36, outline=ACCENT, width=4)
-        self.c.create_oval(x - 5, y - 5, x + 5, y + 5, fill=TEXT, outline="")
+        n = len(self.queue)
+        self.c.create_rectangle(0, h - 6, w * self.i / n, h, fill=ACCENT, outline="")
+        label = "Follow the dot with your eyes" if phase == "calibration" else "Checking accuracy - keep following"
+        self.app.text(w / 2, 36, label, 16, MUTED)
+        self.status = self.app.text(w / 2, h - 36, "", 14, WARN)
+        self.ring = self.c.create_oval(x - 40, y - 40, x + 40, y + 40, outline=ACCENT, width=4)
+        self.c.create_oval(x - 6, y - 6, x + 6, y + 6, fill=TEXT, outline="")
         self.samples, self.t0, self.state = [], now, "point"
 
     def on_samples(self, samples) -> None:
         rec = self.app.recorder
-        phase, target = (self.queue[self.i] if self.state == "point" and self.i < len(self.queue)
-                         else ("calibration", None))
-        capturing = self.state == "point" and time.time() - self.t0 >= self.app.settings.settle_s
+        pointing = self.state == "point" and self.i < len(self.queue)
+        phase, target = self.queue[self.i] if pointing else ("calibration", None)
+        start = self.t0 + self.app.settings.settle_s
         for smp in samples:
             if rec:
                 rec.sample(smp, phase, f"{target[0]},{target[1]}" if target else "")
-            if capturing and smp.valid and smp.features is not None and smp.t >= self.t0 + self.app.settings.settle_s:
+            if pointing and smp.valid and smp.features is not None and smp.t >= start:
                 self.samples.append(smp.features)
 
     def _finish_point(self, now: float) -> None:
         phase, target = self.queue[self.i]
-        if len(self.samples) >= 8:
+        if len(self.samples) >= 10:
             self.done[phase].append((target, np.array(self.samples)))
         elif self.retries < 2:
             self.retries += 1
-            self.c.itemconfig(self.status, text="Can't see your eyes - look at the dot", fill=WARN)
+            self.c.itemconfig(self.status, text="Can't see your eyes - look at the dot")
             self.samples, self.t0 = [], now  # same dot again
             return
         self.i += 1
         self.retries = 0
         self._next_point(now)
 
+    # 3. result
+
     def _fit(self) -> None:
         w, h = self.app.size()
         self.state = "result"
         try:
-            model, loo = cal.fit_calibration(self.done["calibration"])
+            first, _ = cal.fit_calibration(self.done["calibration"])
         except ValueError:
-            self.result = None
-            self.app.text(w / 2, h / 2 - 20, "Calibration failed: the eyes were not visible on enough dots.", 22, WARN)
-            self.app.text(w / 2, h / 2 + 30, "Face the camera in even light, then press R to retry · Esc = back", 16, MUTED)
+            self.app.text(w / 2, h / 2 - 20, "Calibration failed: your eyes were not visible on enough dots.", 22,
+                          WARN)
+            self.app.text(w / 2, h / 2 + 30, "Light your face from the front, then press R to retry · Esc = back",
+                          16, MUTED)
             return
-        val = cal.validate(model, self.done["validation"]) if self.done["validation"] else {}
+        # accuracy on the check dots the model never saw, then the final model learns from every dot
+        val = cal.validate(first, self.done["validation"]) if self.done["validation"] else {}
+        model, loo = cal.fit_calibration(self.done["calibration"] + self.done["validation"])
         self.result = cal.Profile(self.user_id, (w, h), model, loo, val)
-        acc = self.result.accuracy_px
-        for target, smp in self.done["calibration"] + self.done["validation"]:
-            px, py = np.median(model.predict(smp), axis=0)
+        for (target, smp), colour in [(p, TEXT) for p in self.done["calibration"]] + \
+                                     [(p, TARGET) for p in self.done["validation"]]:
+            px, py = np.median(first.predict(cal.drop_outliers(smp)), axis=0)
             tx, ty = target
             self.c.create_line(tx, ty, px, py, fill=LINE, width=2)
-            self.c.create_oval(tx - 8, ty - 8, tx + 8, ty + 8, outline=TEXT, width=2)
+            self.c.create_oval(tx - 9, ty - 9, tx + 9, ty + 9, outline=colour, width=2)
             self.c.create_oval(px - 6, py - 6, px + 6, py + 6, fill=OK, outline="")
+        acc = self.result.accuracy_px
         cell = (h - BoardScreen.TOP - 3 * BoardScreen.GAP) / 3
-        quality = "good" if acc < cell / 4 else "usable" if acc < cell / 2 else "poor - consider repeating"
-        y = h * 0.2  # between the top row of dots and the validation dots
-        self.app.text(w / 2, y - 35, f"Accuracy {acc:.0f} px ({quality})", 28, weight="bold")
-        self.app.text(w / 2, y + 5, f"Board buttons are {cell:.0f} px tall. "
-                      f"White = dot, green = where the gaze landed.", 14, MUTED)
-        self.app.text(w / 2, y + 40, "Enter = continue · R = repeat · Esc = back", 16, ACCENT)
+        quality, colour = (("good", OK) if acc < cell / 3 else ("usable", TARGET) if acc < cell / 1.6
+                           else ("poor - press R to repeat", WARN))
+        y = h * 0.2
+        self.app.text(w / 2, y - 38, f"Accuracy {acc:.0f} px", 30, colour, "bold")
+        self.app.text(w / 2, y + 2, f"{quality} · board buttons are {cell:.0f} px tall", 15, MUTED)
+        self.app.text(w / 2, y + 30, "white/yellow ring = dot (yellow = check dot) · green = where your gaze landed",
+                      13, MUTED)
+        self.app.text(w / 2, y + 66, "Enter = continue · R = repeat · Esc = back", 17, ACCENT, "bold")
 
     def on_key(self, e) -> None:
         if e.keysym == "Escape":
+            self.app.camera.show_camera = self.app.settings.show_camera
             self.app.show(HomeScreen)
+        elif self.state == "position" and e.keysym == "space":
+            self._begin_dots(time.time())
         elif self.state == "result" and e.keysym.lower() == "r":
             self.app.show(CalibrationScreen, user_id=self.user_id, then=self.then)
         elif self.state == "result" and e.keysym in ("Return", "space") and self.result:
@@ -396,27 +465,33 @@ class CalibrationScreen(Screen):
             self.app.source.set_mapping(self.result.model, self.result.screen)
             v = self.result.validation
             self.app.recorder.save_info(calibration={
-                "points": len(self.done["calibration"]), "loo_error_px": round(self.result.loo_error_px, 1),
-                "accuracy_px": round(self.result.accuracy_px, 1),
+                "points": len(self.done["calibration"]), "check_points": len(self.done["validation"]),
+                "loo_error_px": round(self.result.loo_error_px, 1), "accuracy_px": round(self.result.accuracy_px, 1),
                 "precision_px": round(v.get("precision_px", 0.0), 1), "model": self.result.model.design})
+            self.app.camera.show_camera = self.app.settings.show_camera
             self.then()
+
+    def close(self) -> None:
+        self.app.camera.show_camera = self.app.settings.show_camera
 
 
 # Board and experiment
 
 
 class BoardScreen(Screen):
-    TOP, GAP = 90, 18
+    TOP, GAP = 96, 22
 
     def __init__(self, app: App, user_id: str, experiment: bool = False):
         super().__init__(app)
         s = app.settings
         self.user_id = user_id
-        self.detector = DwellDetector({}, s.dwell_s, s.grace_s, s.cooldown_s)
+        self.detector = DwellDetector({}, s.dwell_s, s.grace_s, s.cooldown_s, s.stick_px)
         self.gaze: tuple[float, float] | None = None
+        self.progress: dict[str, float] = {}
         self.flash_until: dict[str, float] = {}
         self.last = ""
         self.exp: dict | None = None
+        self.app.camera.dim, self.app.camera.eyes = 0.75, True
         self.layout()
         if experiment:
             self.start_experiment()
@@ -425,10 +500,11 @@ class BoardScreen(Screen):
 
     def layout(self) -> None:
         self.c.delete("all")
+        self.app.camera.reset()
         w, h = self.app.size()
         g, top = self.GAP, self.TOP
         bw, bh = (w - 4 * g) / 3, (h - top - 3 * g) / 3
-        size = int(bh / 6)  # same size on every button, shrunk until the longest word fits
+        size = int(bh / 5.5)  # same size on every button, shrunk until the longest word fits
         while size > 12 and max(tkfont.Font(family=FONT, size=size, weight="bold").measure(b)
                                 for b in BUTTONS) > 0.85 * bw:
             size -= 2
@@ -437,21 +513,39 @@ class BoardScreen(Screen):
             r, col = divmod(i, 3)
             x, y = g + col * (bw + g), top + r * (bh + g)
             self.rects[name] = (x, y, bw, bh)
+            self.app.text(x + bw / 2 + 3, y + bh / 2 + 3, name, size, "#000000", "bold")
             self.items[name] = {
-                "card": self.c.create_rectangle(x, y, x + bw, y + bh, fill=CARD, outline=LINE, width=3),
-                "fill": self.c.create_rectangle(x, y + bh, x + bw, y + bh, fill=CARD_ON, outline=""),
-                "label": self.app.text(x + bw / 2, y + bh / 2, name, size, weight="bold"),
+                "card": self.app.rounded(x, y, x + bw, y + bh, 22, outline=LINE, width=2),
+                "bar": self.c.create_rectangle(x + 14, y + bh - 16, x + 14, y + bh - 8, fill=ACCENT, outline="",
+                                               state="hidden"),
+                "label": self.app.text(x + bw / 2, y + bh / 2, name, size, TEXT, "bold"),
             }
         self.detector.buttons = self.rects
         self.detector.reset()
-        self.title = self.app.text(g, top * 0.36, "", 20, weight="bold", anchor="w")
-        self.info = self.app.text(g, top * 0.74, "", 12, MUTED, anchor="w")
-        self.cursor = self.c.create_oval(-20, -20, -20, -20, fill=WARN, outline=BG, width=2)
-        self.overlay: list[int] = []
+        self.progress.clear()
+        self.title = self.app.text(g + 4, top * 0.38, "", 22, weight="bold", anchor="w")
+        self.info = self.app.text(g + 4, top * 0.74, "", 12, MUTED, anchor="w")
+        self.fps = self.app.text(w - g - 4, top * 0.38, "", 12, MUTED, anchor="e")
+        self.cursor = [self.c.create_oval(-50, -50, -40, -40, outline="#000000", width=6),
+                       self.c.create_oval(-50, -50, -40, -40, outline=TARGET, width=3),
+                       self.c.create_oval(-50, -50, -40, -40, fill=TARGET, outline="")]
         self._refresh_header()
 
     def on_resize(self) -> None:
         self.layout()
+
+    def tints(self):
+        w, h = self.app.size()
+        now = time.time()
+        out = [(0, 0, w, self.TOP - 8, BG, 0.7)]
+        for name, (x, y, bw, bh) in self.rects.items():
+            out.append((x, y, x + bw, y + bh, BG, 0.45))
+            if self.flash_until.get(name, 0) > now:
+                out.append((x, y, x + bw, y + bh, OK, 0.45))
+            elif self.progress.get(name):
+                p = round(self.progress[name], 2)
+                out.append((x, y + bh * (1 - p), x + bw, y + bh, ACCENT, 0.35))
+        return out
 
     def _refresh_header(self) -> None:
         if self.exp and self.exp["state"] == "done":
@@ -460,23 +554,25 @@ class BoardScreen(Screen):
             e = self.exp
             target = e["trials"][e["i"]][1] if e["i"] < len(e["trials"]) else ""
             title = f"Look at  {target}" if target else ""
-            info = f"Experiment · trial {min(e['i'] + 1, len(e['trials']))}/{len(e['trials'])} · dwell {self.detector.dwell_s:g} s"
+            info = (f"Experiment · trial {min(e['i'] + 1, len(e['trials']))} of {len(e['trials'])} · "
+                    f"dwell {self.detector.dwell_s:g} s · Esc stops")
         else:
-            title = f"{self.last}  -  “{PHRASES[self.last]}”" if self.last else "Look at a word and hold your gaze"
-            info = f"{self.user_id} · dwell {self.detector.dwell_s:g} s · 3/4/5 dwell · E experiment · C cursor · Esc home"
+            title = f"{self.last}  ·  “{PHRASES[self.last]}”" if self.last else "Look at a word and hold your gaze"
+            info = (f"{self.user_id} · dwell {self.detector.dwell_s:g} s  —  3/4/5 dwell · E experiment · "
+                    f"R recalibrate · C cursor · V camera · Esc home")
         self.c.itemconfig(self.title, text=title, fill=TARGET if self.exp else TEXT)
         self.c.itemconfig(self.info, text=info)
 
-    def _paint(self, name: str, progress: float = 0.0, now: float = 0.0) -> None:
+    def _paint(self, name: str, progress: float, now: float) -> None:
         x, y, bw, bh = self.rects[name]
         it = self.items[name]
+        self.progress[name] = progress
         flashing = self.flash_until.get(name, 0) > now
         is_target = bool(self.exp and self.exp["state"] == "trial" and self.exp["trials"][self.exp["i"]][1] == name)
         outline = OK if flashing else TARGET if is_target else ACCENT if progress > 0 else LINE
-        self.c.itemconfig(it["card"], fill="#1f3a2a" if flashing else CARD, outline=outline,
-                          width=6 if is_target or flashing else 3)
-        self.c.coords(it["fill"], x, y + bh * (1 - progress), x + bw, y + bh)
-        self.c.tag_raise(it["label"])
+        self.c.itemconfig(it["card"], outline=outline, width=6 if (is_target or flashing or progress) else 2)
+        self.c.coords(it["bar"], x + 14, y + bh - 16, x + 14 + (bw - 28) * progress, y + bh - 8)
+        self.c.itemconfig(it["bar"], state="normal" if progress > 0 else "hidden")
 
     # gaze
 
@@ -489,31 +585,33 @@ class BoardScreen(Screen):
                 rec.sample(s, mode, target)
             if s.x is not None:
                 self.gaze = (s.x, s.y)
+            elif not s.blink:
+                self.gaze = None
             if e and e["state"] != "trial":
                 continue
             for ev in self.detector.update(s.x, s.y, s.t):
                 self._handle(ev, mode, target)
         if self.gaze and self.app.settings.show_cursor:
             x, y = self.gaze
-            self.c.coords(self.cursor, x - 9, y - 9, x + 9, y + 9)
-            self.c.tag_raise(self.cursor)
+            for item, r in zip(self.cursor, (24, 24, 5)):
+                self.c.coords(item, x - r, y - r, x + r, y + r)
+                self.c.tag_raise(item)
         else:
-            self.c.coords(self.cursor, -20, -20, -20, -20)
+            for item in self.cursor:
+                self.c.coords(item, -50, -50, -40, -40)
 
     def _handle(self, ev, mode: str, target: str) -> None:
         e = self.exp
         if self.app.recorder:
             self.app.recorder.event(ev, self.detector.dwell_s, mode, e["i"] + 1 if e else "", target)
-        if ev.type == GAZE_ENTER:
-            if e:
+        if ev.type in (GAZE_ENTER, DWELL_PROGRESS):
+            if e and ev.type == GAZE_ENTER:
                 e["attempts"] += 1
-            self._paint(ev.button, 0.0, ev.t)
-        elif ev.type == DWELL_PROGRESS:
             self._paint(ev.button, ev.progress, ev.t)
         elif ev.type == GAZE_LEAVE:
             self._paint(ev.button, 0.0, ev.t)
         elif ev.type == BUTTON_SELECTED:
-            self.flash_until[ev.button] = time.time() + 0.8
+            self.flash_until[ev.button] = time.time() + 0.9
             self._paint(ev.button, 0.0, time.time())
             print(f"BUTTON_SELECTED {ev.button}")
             if e:
@@ -525,6 +623,9 @@ class BoardScreen(Screen):
             self._refresh_header()
 
     def update(self, now: float) -> None:
+        src = self.app.source
+        if getattr(src, "fps", 0):
+            self.c.itemconfig(self.fps, text=f"camera {src.fps:.0f} fps · {src.status}")
         for name, until in list(self.flash_until.items()):
             if until <= now:
                 del self.flash_until[name]
@@ -590,13 +691,11 @@ class BoardScreen(Screen):
         if self.app.recorder:
             self.app.recorder.save_info(experiment=summary)
         w, h = self.app.size()
-        self.overlay = [
-            self.c.create_rectangle(w / 2 - 330, h / 2 - 130, w / 2 + 330, h / 2 + 130, fill=CARD, outline=OK, width=3),
-            self.app.text(w / 2, h / 2 - 70, "Experiment complete", 26, weight="bold"),
-            self.app.text(w / 2, h / 2 - 15, f"Accuracy {acc:.0f}%  ({len(ok)} of {len(e['results'])})", 20),
-            self.app.text(w / 2, h / 2 + 25, f"Mean selection time {summary['mean_selection_time_s'] or 0:.1f} s", 20),
-            self.app.text(w / 2, h / 2 + 85, "Enter = back to the board · Esc = home", 15, ACCENT),
-        ]
+        self.app.rounded(w / 2 - 340, h / 2 - 140, w / 2 + 340, h / 2 + 140, 26, fill=PANEL, outline=OK, width=3)
+        self.app.text(w / 2, h / 2 - 78, "Experiment complete", 28, weight="bold")
+        self.app.text(w / 2, h / 2 - 20, f"Accuracy {acc:.0f}%  ({len(ok)} of {len(e['results'])})", 21)
+        self.app.text(w / 2, h / 2 + 22, f"Mean selection time {summary['mean_selection_time_s'] or 0:.1f} s", 21)
+        self.app.text(w / 2, h / 2 + 88, "Enter = back to the board · Esc = home", 15, ACCENT)
         self.c.itemconfig(self.title, text="")
         self.c.itemconfig(self.info, text="")
         print(f"Experiment: {summary}")
@@ -604,7 +703,12 @@ class BoardScreen(Screen):
     def on_key(self, e) -> None:
         key = e.keysym
         if key == "Escape":
-            self.app.show(HomeScreen)
+            if self.exp and self.exp["state"] != "done":
+                self.exp = None  # stop the experiment, stay on the board
+                self.detector.set_dwell(self.app.settings.dwell_s)
+                self.layout()
+            else:
+                self.app.show(HomeScreen)
         elif self.exp and self.exp["state"] == "done" and key == "Return":
             self.exp = None
             self.detector.set_dwell(self.app.settings.dwell_s)
@@ -617,6 +721,13 @@ class BoardScreen(Screen):
             self._refresh_header()
         elif key.lower() == "c":
             self.app.settings.show_cursor = not self.app.settings.show_cursor
+        elif key.lower() == "v":
+            self.app.settings.show_camera = not self.app.settings.show_camera
+            self.app.camera.show_camera = self.app.settings.show_camera
+        elif key.lower() == "r" and self.app.source.needs_calibration:
+            uid = self.user_id
+            self.app.show(CalibrationScreen, user_id=uid,
+                          then=lambda: self.app.show(BoardScreen, user_id=uid))
         elif key.lower() == "e":
             self.layout()
             self.start_experiment()

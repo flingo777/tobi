@@ -35,9 +35,11 @@ def _finite(v) -> bool:
 
 class DwellDetector:
     def __init__(self, buttons: dict[str, Rect], dwell_s: float = 3.0,
-                 grace_s: float = 0.25, cooldown_s: float = 1.0):
+                 grace_s: float = 0.25, cooldown_s: float = 1.0, stick_px: float = 0.0):
+        """stick_px: the button being looked at keeps the gaze until it is this far outside it,
+        so jitter near an edge doesn't restart the timer."""
         self.buttons = dict(buttons)
-        self.grace_s, self.cooldown_s = grace_s, cooldown_s
+        self.grace_s, self.cooldown_s, self.stick_px = grace_s, cooldown_s, stick_px
         self.set_dwell(dwell_s)
         self._selected_at: dict[str, float] = {}
         self._last_t: float | None = None
@@ -74,6 +76,11 @@ class DwellDetector:
         self._last_t = t
         events: list[DwellEvent] = []
         target = self.button_at(x, y)
+        if self.current is not None and target != self.current and _finite(x) and _finite(y):
+            bx, by, bw, bh = self.buttons[self.current]
+            m = self.stick_px
+            if bx - m <= x <= bx + bw + m and by - m <= y <= by + bh + m:
+                target = self.current
 
         if self.current is not None and target != self.current:
             if self._away_since is None:

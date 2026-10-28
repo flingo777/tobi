@@ -31,20 +31,25 @@ PHRASES = {
 
 DWELL_SETTINGS = (3.0, 4.0, 5.0)
 
+# Eye features computed by eyes.py for every frame, in this order (the calibration model's inputs).
+FEATURES = ("iris_x", "iris_y", "open", "yaw", "pitch", "face_x", "face_y", "face_scale")
+
 
 @dataclass
 class Settings:
     user: str = ""                    # preselected user on the home screen
     camera: int = 0
-    camera_size: tuple[int, int] = (640, 480)
+    camera_size: tuple[int, int] = (1280, 720)
     source: str = "webcam"            # webcam | tobii | mouse
     fullscreen: bool = True
+    show_camera: bool = True          # live camera behind the board (V toggles)
     calibration_points: int = 9       # 5 or 9
-    validation_points: int = 4        # extra points used only to measure accuracy
-    settle_s: float = 0.8             # per calibration dot: wait, then capture
-    capture_s: float = 1.2
+    validation_points: int = 4        # extra points: measure accuracy first, then refine the fit
+    settle_s: float = 0.9             # per calibration dot: wait for the eyes to land, then capture
+    capture_s: float = 1.5
     dwell_s: float = 3.0
-    grace_s: float = 0.25             # gaze may leave a button this long (blinks, jitter)
+    grace_s: float = 0.3              # gaze may leave a button this long (blinks, jitter)
+    stick_px: float = 40.0            # a button keeps the gaze until it is this far outside it
     cooldown_s: float = 1.0
     trials_per_setting: int = 3       # experiment: trials for each of 3 s / 4 s / 5 s
     trial_timeout_s: float = 20.0     # experiment: give up on a target after this long
