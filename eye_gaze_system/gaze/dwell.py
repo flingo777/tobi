@@ -1,15 +1,17 @@
-"""Team 4 (26BIT0206): dwell-based selection.
+"""Team 4 (26BIT0206): dwell-based selection, and the blink pattern for EMERGENCY.
 
 * gaze enters a button             -> GAZE_ENTER, timer starts
 * gaze stays on it                 -> DWELL_PROGRESS (progress 0..1)
 * gaze leaves for > grace period   -> GAZE_LEAVE, timer resets
   (shorter gaps, such as blinks or tracker jitter, are tolerated)
 * dwell time reached               -> BUTTON_SELECTED, then a cooldown on that button
+* N quick blinks (BlinkTrigger)    -> EMERGENCY, independent of where the user looks
 """
 
 from __future__ import annotations
 
 import math
+from collections import deque
 from dataclasses import dataclass
 
 GAZE_ENTER = "GAZE_ENTER"
@@ -104,3 +106,41 @@ class DwellDetector:
             elif not events or events[-1].type != GAZE_ENTER:
                 events.append(DwellEvent(DWELL_PROGRESS, self.current, fixation, t, fixation / self.dwell_s))
         return events
+
+
+class BlinkTrigger:
+    """`count` blinks within `window_s` seconds -> trigger.
+
+    A blink counts when the eyes reopen. Closures longer than `max_blink_s`
+    (resting the eyes) are not blinks, and people blink naturally only every
+    few seconds, so three quick blinks are a deliberate signal.
+    """
+
+    def __init__(self, count: int = 3, window_s: float = 2.0, max_blink_s: float = 0.8):
+        self.count, self.window_s, self.max_blink_s = count, window_s, max_blink_s
+        self.times: deque[float] = deque()
+        self._closed_at: float | None = None
+        self.total = 0
+
+    def update(self, closed: bool, t: float) -> tuple[bool, bool]:
+        """Feed one sample's blink flag. Returns (a blink just ended, the pattern is complete)."""
+        ended = False
+        if closed and self._closed_at is None:
+            self._closed_at = t
+        elif not closed and self._closed_at is not None:
+            if t - self._closed_at <= self.max_blink_s:
+                ended = True
+                self.total += 1
+                self.times.append(t)
+            self._closed_at = None
+        while self.times and t - self.times[0] > self.window_s:
+            self.times.popleft()
+        if self.count > 0 and len(self.times) >= self.count:
+            self.times.clear()
+            return ended, True
+        return ended, False
+
+    @property
+    def pending(self) -> int:
+        """Blinks so far towards the pattern (they expire after window_s)."""
+        return len(self.times)

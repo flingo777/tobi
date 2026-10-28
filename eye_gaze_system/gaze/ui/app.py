@@ -5,7 +5,8 @@ start the board or the experiment. Everything after that is driven by gaze
 alone: calibration starts once the face is well placed and advances by itself,
 and the board selects by dwell. The live camera stays visible behind the board.
 
-Keys: Esc back/quit · 3/4/5 dwell · C cursor · V camera · R recalibrate · E experiment · F11 fullscreen
+Keys: Esc back/quit · 3/4/5 dwell · P pause · C cursor · V camera · R recalibrate · E experiment ·
+      F11 fullscreen · Space stops the EMERGENCY alarm. Mouse mode: hold the left button = eyes closed.
 """
 
 from __future__ import annotations
@@ -20,8 +21,9 @@ import tkinter.font as tkfont
 import numpy as np
 
 from .. import calibration as cal
-from ..config import BUTTONS, DWELL_SETTINGS, PHRASES, Settings
-from ..dwell import BUTTON_SELECTED, DWELL_PROGRESS, GAZE_ENTER, GAZE_LEAVE, DwellDetector, DwellEvent
+from ..config import BOARD, BOARD_BUTTONS, DWELL_SETTINGS, EMERGENCY, PHRASES, Settings
+from ..dwell import (BUTTON_SELECTED, DWELL_PROGRESS, GAZE_ENTER, GAZE_LEAVE, BlinkTrigger, DwellDetector,
+                     DwellEvent)
 from ..recorder import SessionRecorder
 from ..sources import GazeSource, MouseSource
 from ..speech import say
@@ -49,6 +51,8 @@ class App:
         self.recorder: SessionRecorder | None = None
 
         self.canvas.bind("<Motion>", self._on_motion)
+        self.canvas.bind("<ButtonPress-1>", lambda e: self._on_press(True))
+        self.canvas.bind("<ButtonRelease-1>", lambda e: self._on_press(False))
         self.root.bind("<Key>", lambda e: self.screen and self.screen.on_key(e))
         self.root.bind("<F11>", lambda e: self.root.attributes(
             "-fullscreen", not self.root.attributes("-fullscreen")))
@@ -72,6 +76,11 @@ class App:
     def _on_motion(self, e) -> None:
         if isinstance(self.source, MouseSource):
             self.source.push(e.x, e.y)
+
+    def _on_press(self, down: bool) -> None:
+        """Mouse mode: holding the left button plays closed eyes, so blinks can be tested."""
+        if isinstance(self.source, MouseSource):
+            self.source.closed = down
 
     def _tick(self) -> None:
         samples = self.source.poll()
@@ -267,7 +276,8 @@ class HomeScreen(Screen):
         if s.needs_calibration:
             advice, good = face_advice(s.last_raw)  # last_raw is empty while no face is found
             self.c.itemconfig(self.status_item, text=("● " if good else "○ ") + advice, fill=OK if good else WARN)
-            self.c.itemconfig(self.substatus_item, text=f"Camera {s.fps:.0f} fps · {s.status}")
+            blinks = s.tracker.blink.count if hasattr(s, "tracker") else 0
+            self.c.itemconfig(self.substatus_item, text=f"Camera {s.fps:.0f} fps · {s.status} · {blinks} blinks")
         else:
             self.c.itemconfig(self.status_item, text=f"Input: {self.app.settings.source}", fill=TEXT)
             self.c.itemconfig(self.substatus_item, text=s.status)
@@ -479,6 +489,13 @@ class CalibrationScreen(Screen):
 
 
 class BoardScreen(Screen):
+    """3x3 board: 8 words around a clear middle cell that shows the user's face and the blink state.
+
+    Looking at the middle cell never selects anything, so it is also a place to rest the eyes.
+    Blinking `emergency_blinks` times within `emergency_window_s` raises the EMERGENCY alarm,
+    which keeps sounding until a caregiver presses Space.
+    """
+
     TOP, GAP = 96, 22
 
     def __init__(self, app: App, user_id: str, experiment: bool = False):
@@ -486,10 +503,17 @@ class BoardScreen(Screen):
         s = app.settings
         self.user_id = user_id
         self.detector = DwellDetector({}, s.dwell_s, s.grace_s, s.cooldown_s, s.stick_px)
+        self.blinks = BlinkTrigger(s.emergency_blinks, s.emergency_window_s)
         self.gaze: tuple[float, float] | None = None
         self.progress: dict[str, float] = {}
         self.flash_until: dict[str, float] = {}
+        self.blink_flash_until = 0.0
+        self.eyes_closed = False
+        self.face_lost_since: float | None = None
+        self.history: list[tuple[str, str]] = []  # (time, word), newest last
         self.last = ""
+        self.paused = False
+        self.alarm: dict | None = None
         self.exp: dict | None = None
         self.app.camera.dim, self.app.camera.eyes = 0.75, True
         self.layout()
@@ -506,12 +530,15 @@ class BoardScreen(Screen):
         bw, bh = (w - 4 * g) / 3, (h - top - 3 * g) / 3
         size = int(bh / 5.5)  # same size on every button, shrunk until the longest word fits
         while size > 12 and max(tkfont.Font(family=FONT, size=size, weight="bold").measure(b)
-                                for b in BUTTONS) > 0.85 * bw:
+                                for b in BOARD_BUTTONS) > 0.85 * bw:
             size -= 2
         self.rects, self.items = {}, {}
-        for i, name in enumerate(BUTTONS):
+        for i, name in enumerate(BOARD):
             r, col = divmod(i, 3)
             x, y = g + col * (bw + g), top + r * (bh + g)
+            if name is None:
+                self.center = (x, y, bw, bh)
+                continue
             self.rects[name] = (x, y, bw, bh)
             self.app.text(x + bw / 2 + 3, y + bh / 2 + 3, name, size, "#000000", "bold")
             self.items[name] = {
@@ -520,16 +547,35 @@ class BoardScreen(Screen):
                                                state="hidden"),
                 "label": self.app.text(x + bw / 2, y + bh / 2, name, size, TEXT, "bold"),
             }
+        self._layout_center()
         self.detector.buttons = self.rects
         self.detector.reset()
         self.progress.clear()
         self.title = self.app.text(g + 4, top * 0.38, "", 22, weight="bold", anchor="w")
         self.info = self.app.text(g + 4, top * 0.74, "", 12, MUTED, anchor="w")
-        self.fps = self.app.text(w - g - 4, top * 0.38, "", 12, MUTED, anchor="e")
+        self.clock = self.app.text(w - g - 4, top * 0.38, "", 18, TEXT, "bold", anchor="e")
+        self.status = self.app.text(w - g - 4, top * 0.74, "", 12, MUTED, anchor="e")
         self.cursor = [self.c.create_oval(-50, -50, -40, -40, outline="#000000", width=6),
                        self.c.create_oval(-50, -50, -40, -40, outline=TARGET, width=3),
                        self.c.create_oval(-50, -50, -40, -40, fill=TARGET, outline="")]
+        self.overlay: list[int] = []
         self._refresh_header()
+
+    def _layout_center(self) -> None:
+        """The clear middle cell: blink-pattern dots on top, eye state at the bottom, warnings in the middle."""
+        x, y, bw, bh = self.center
+        cx = x + bw / 2
+        self.center_frame = self.app.rounded(x, y, x + bw, y + bh, 22, outline=LINE, width=2, dash=(8, 6))
+        n = self.app.settings.emergency_blinks
+        self.blink_dots = [self.c.create_oval(0, 0, 0, 0, outline=WARN, width=2) for _ in range(n)]
+        for i, dot in enumerate(self.blink_dots):
+            dx = cx + (i - (n - 1) / 2) * 30
+            self.c.coords(dot, dx - 9, y + 26 - 9, dx + 9, y + 26 + 9)
+        if n:
+            self.app.text(cx, y + 54, f"blink {n}× quickly = EMERGENCY", 12, TEXT, shadow=True)
+        self.center_warn = self.app.text(cx, y + bh / 2, "", 16, WARN, "bold", shadow=True, width=bw - 30,
+                                         justify="center")
+        self.eye_state = self.app.text(cx, y + bh - 22, "", 13, TEXT, "bold", shadow=True)
 
     def on_resize(self) -> None:
         self.layout()
@@ -537,6 +583,8 @@ class BoardScreen(Screen):
     def tints(self):
         w, h = self.app.size()
         now = time.time()
+        if self.alarm:  # flashing red over everything
+            return [(0, 0, w, h, "#d01030", 0.55 if int(now * 2.5) % 2 == 0 else 0.3)]
         out = [(0, 0, w, self.TOP - 8, BG, 0.7)]
         for name, (x, y, bw, bh) in self.rects.items():
             out.append((x, y, x + bw, y + bh, BG, 0.45))
@@ -545,12 +593,19 @@ class BoardScreen(Screen):
             elif self.progress.get(name):
                 p = round(self.progress[name], 2)
                 out.append((x, y + bh * (1 - p), x + bw, y + bh, ACCENT, 0.35))
+        x, y, bw, bh = self.center
+        if self.blink_flash_until > now or self.eyes_closed:
+            out.append((x, y, x + bw, y + bh, TARGET, 0.18))
+        if self.paused:
+            out.append((0, self.TOP - 8, w, h, BG, 0.55))
         return out
 
     def _refresh_header(self) -> None:
         if self.exp and self.exp["state"] == "done":
             return
-        if self.exp:
+        if self.paused:
+            title, info = "Paused", "Selections are off · P resumes"
+        elif self.exp:
             e = self.exp
             target = e["trials"][e["i"]][1] if e["i"] < len(e["trials"]) else ""
             title = f"Look at  {target}" if target else ""
@@ -558,9 +613,9 @@ class BoardScreen(Screen):
                     f"dwell {self.detector.dwell_s:g} s · Esc stops")
         else:
             title = f"{self.last}  ·  “{PHRASES[self.last]}”" if self.last else "Look at a word and hold your gaze"
-            info = (f"{self.user_id} · dwell {self.detector.dwell_s:g} s  —  3/4/5 dwell · E experiment · "
-                    f"R recalibrate · C cursor · V camera · Esc home")
-        self.c.itemconfig(self.title, text=title, fill=TARGET if self.exp else TEXT)
+            info = (f"{self.user_id} · dwell {self.detector.dwell_s:g} s  —  3/4/5 dwell · P pause · E experiment · "
+                    f"R recalibrate · C cursor · V camera")
+        self.c.itemconfig(self.title, text=title, fill=TARGET if self.exp or self.paused else TEXT)
         self.c.itemconfig(self.info, text=info)
 
     def _paint(self, name: str, progress: float, now: float) -> None:
@@ -574,7 +629,12 @@ class BoardScreen(Screen):
         self.c.coords(it["bar"], x + 14, y + bh - 16, x + 14 + (bw - 28) * progress, y + bh - 8)
         self.c.itemconfig(it["bar"], state="normal" if progress > 0 else "hidden")
 
-    # gaze
+    def _clear_dwell(self, now: float) -> None:
+        self.detector.reset()
+        for name in self.rects:
+            self._paint(name, 0.0, now)
+
+    # gaze and blinks
 
     def on_samples(self, samples) -> None:
         rec, e = self.app.recorder, self.exp
@@ -583,15 +643,25 @@ class BoardScreen(Screen):
             target = e["trials"][e["i"]][1] if e and e["state"] == "trial" else ""
             if rec:
                 rec.sample(s, mode, target)
+            self.eyes_closed = s.blink
+            self.face_lost_since = None if s.face else (self.face_lost_since or s.t)
             if s.x is not None:
                 self.gaze = (s.x, s.y)
             elif not s.blink:
                 self.gaze = None
-            if e and e["state"] != "trial":
+            if self.alarm:
+                continue
+            ended, triggered = self.blinks.update(s.blink, s.t)
+            if ended:
+                self.blink_flash_until = time.time() + 0.25
+            if triggered:
+                self._emergency(s.t)
+                continue
+            if self.paused or (e and e["state"] != "trial"):
                 continue
             for ev in self.detector.update(s.x, s.y, s.t):
                 self._handle(ev, mode, target)
-        if self.gaze and self.app.settings.show_cursor:
+        if self.gaze and self.app.settings.show_cursor and not self.alarm:
             x, y = self.gaze
             for item, r in zip(self.cursor, (24, 24, 5)):
                 self.c.coords(item, x - r, y - r, x + r, y + r)
@@ -618,14 +688,54 @@ class BoardScreen(Screen):
                 self._trial_done(ev.button, timed_out=False)
             else:
                 self.last = ev.button
+                self.history.append((time.strftime("%H:%M"), ev.button))
                 if self.app.settings.speak:
                     say(PHRASES[ev.button])
             self._refresh_header()
 
+    # emergency
+
+    def _emergency(self, t: float) -> None:
+        now = time.time()
+        print("BUTTON_SELECTED EMERGENCY (blinks)")
+        self.alarm = {"next_say": now, "next_bell": now}
+        self._clear_dwell(now)
+        e = self.exp
+        if self.app.recorder:
+            self.app.recorder.emergency(t, self.app.settings.emergency_blinks, self.detector.dwell_s,
+                                        e["i"] + 1 if e else "")
+        self.history.append((time.strftime("%H:%M"), EMERGENCY))
+        self.c.itemconfig("all", state="hidden")  # nothing but the alarm on screen
+        self.c.itemconfig(self.app.camera.item, state="normal")
+        w, h = self.app.size()
+        self.overlay = [
+            self.app.text(w / 2, h / 2 - 60, "EMERGENCY", 72, TEXT, "bold", shadow=True),
+            self.app.text(w / 2, h / 2 + 20, f"“{PHRASES[EMERGENCY]}”", 26, TEXT, shadow=True),
+            self.app.text(w / 2, h / 2 + 90, "Caregiver: press Space to stop the alarm", 18, TARGET, "bold",
+                          shadow=True),
+        ]
+
+    def _stop_alarm(self) -> None:
+        self.alarm = None
+        self.layout()
+        e = self.exp
+        if e and e["state"] in ("trial", "pause"):  # repeat the interrupted trial
+            e["state"], e["until"] = "pause", time.time() + 1.5
+        self._refresh_header()
+
     def update(self, now: float) -> None:
         src = self.app.source
-        if getattr(src, "fps", 0):
-            self.c.itemconfig(self.fps, text=f"camera {src.fps:.0f} fps · {src.status}")
+        self.c.itemconfig(self.clock, text=time.strftime("%H:%M"))
+        self._show_history()
+        self._update_center(now)
+        if self.alarm:
+            if now >= self.alarm["next_bell"]:
+                self.app.root.bell()
+                self.alarm["next_bell"] = now + 0.7
+            if now >= self.alarm["next_say"] and self.app.settings.speak:
+                say(PHRASES[EMERGENCY])
+                self.alarm["next_say"] = now + 5.0
+            return
         for name, until in list(self.flash_until.items()):
             if until <= now:
                 del self.flash_until[name]
@@ -635,9 +745,7 @@ class BoardScreen(Screen):
             return
         if e["state"] == "pause" and now >= e["until"]:
             e["state"], e["t0"], e["attempts"] = "trial", now, 0
-            self.detector.reset()
-            for name in BUTTONS:
-                self._paint(name, 0.0, now)
+            self._clear_dwell(now)
             self._refresh_header()
         elif e["state"] == "trial" and now - e["t0"] > self.app.settings.trial_timeout_s:
             d = self.detector
@@ -646,6 +754,29 @@ class BoardScreen(Screen):
                 self._handle(DwellEvent(GAZE_LEAVE, d.current, now - d.start_t, now), "experiment", target)
                 d.reset()
             self._trial_done("", timed_out=True)
+
+    def _show_history(self) -> None:
+        """Recent messages, newest first, as many as fit beside the key hints."""
+        for n in (4, 3, 2, 1, 0):
+            text = "  ·  ".join(f"{t} {w}" for t, w in self.history[-n:][::-1]) if n else ""
+            self.c.itemconfig(self.status, text=text)
+            left, right = self.c.bbox(self.info), self.c.bbox(self.status)
+            if not text or not left or not right or right[0] > left[2] + 30:
+                return
+
+    def _update_center(self, now: float) -> None:
+        pending = self.blinks.pending
+        for i, dot in enumerate(self.blink_dots):
+            self.c.itemconfig(dot, fill=WARN if i < pending else "")
+        lost = self.face_lost_since is not None and now - self.face_lost_since > 1.5
+        needs_face = self.app.source.needs_calibration
+        self.c.itemconfig(self.center_warn, text="Can't see your face\nlook at the screen" if lost and needs_face else "")
+        state = "eyes closed" if self.eyes_closed else "blink" if self.blink_flash_until > now else "eyes open"
+        src = self.app.source
+        fps = f"  ·  {src.fps:.0f} fps" if getattr(src, "fps", 0) else ""
+        self.c.itemconfig(self.eye_state, text=f"{state}  ·  {self.blinks.total} blinks{fps}",
+                          fill=TARGET if state != "eyes open" else TEXT)
+        self.c.itemconfig(self.center_frame, outline=TARGET if self.blink_flash_until > now else LINE)
 
     # experiment
 
@@ -656,7 +787,7 @@ class BoardScreen(Screen):
         trials, prev = [], None
         for d in blocks:
             for _ in range(reps):
-                target = random.choice([b for b in BUTTONS if b != prev])
+                target = random.choice([b for b in BOARD_BUTTONS if b != prev])
                 trials.append((d, target))
                 prev = target
         self.exp = {"trials": trials, "i": 0, "state": "pause", "until": time.time() + 2.0,
@@ -702,6 +833,10 @@ class BoardScreen(Screen):
 
     def on_key(self, e) -> None:
         key = e.keysym
+        if self.alarm:
+            if key in ("space", "Return", "Escape"):
+                self._stop_alarm()
+            return
         if key == "Escape":
             if self.exp and self.exp["state"] != "done":
                 self.exp = None  # stop the experiment, stay on the board
@@ -713,6 +848,10 @@ class BoardScreen(Screen):
             self.exp = None
             self.detector.set_dwell(self.app.settings.dwell_s)
             self.layout()
+        elif key.lower() == "p":
+            self.paused = not self.paused
+            self._clear_dwell(time.time())
+            self._refresh_header()
         elif self.exp:
             return
         elif key in ("3", "4", "5"):

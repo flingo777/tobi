@@ -97,6 +97,16 @@ class SessionRecorder:
                 "blink": "yes" if a["blinks"] else "no",
                 "selected": "yes" if selected else "no", "success": "yes" if success else "no"})
 
+    def emergency(self, t: float, blinks: int, dwell_s: float, trial: int | str = "") -> None:
+        """An EMERGENCY triggered by the blink pattern (mode 'blink'; no gaze position involved)."""
+        self._attempt = None
+        self._attempts.write({
+            "user_id": self.info["user_id"], "session_id": self.session_id, "source": self.info["source"],
+            "timestamp": iso(t), "mode": "blink", "trial": trial, "dwell_s": dwell_s, "target": "",
+            "button": "EMERGENCY", "gaze_x": "", "gaze_y": "", "fixation_time": 0.0, "blinks": blinks,
+            "blink": "yes", "selected": "yes", "success": "yes"})
+        self.info["emergencies"] = self.info.get("emergencies", 0) + 1
+
     def trial(self, trial: int, dwell_s: float, target: str, selected: str, selection_time: float,
               attempts: int, timed_out: bool) -> None:
         self._trials.write({

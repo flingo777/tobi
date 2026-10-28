@@ -1,6 +1,6 @@
 # Eye-Gaze Communication System: Batch 1
 
-A webcam (or Tobii) eye-gaze interface for people who communicate with their eyes. The user looks at one of nine words on a board, and holding their gaze for 3–5 seconds selects the word, which is then spoken aloud. Every session is recorded, and one command builds the final gaze dataset and evaluation report.
+A webcam (or Tobii) eye-gaze interface for people who communicate with their eyes. The user looks at one of eight words on a board, and holding their gaze for 3–5 seconds selects the word, which is then spoken aloud. Blinking three times quickly raises an EMERGENCY alarm from anywhere on the board. Every session is recorded, and one command builds the final gaze dataset and evaluation report.
 
 ```
 camera / Tobii ─► face & eye detection ─► calibration (gaze → screen pixels) ─► dwell selection ─► dataset & evaluation
@@ -14,7 +14,7 @@ This folder is the integrated, final version of the five team modules in this re
 | `gaze/sources.py` | 1 · 26BCB0165 | Webcam 1280×720 at 30 fps in a background thread, Tobii (Pro SDK) and mouse input, feature median filter, One Euro cursor smoothing |
 | `gaze/eyes.py` | 2 · 26BCE0341 | MediaPipe face mesh: iris position against the eye corners, eye openness, blink (EAR, adapts to the user), head pose |
 | `gaze/calibration.py` | 3 · 26BME0222 | 5/9-point calibration, one small linear model per axis chosen by leave-one-dot-out error, held-out accuracy, user profiles |
-| `gaze/dwell.py` | 4 · 26BIT0206 | Dwell timer with blink tolerance, sticky button edges and cooldown; `GAZE_ENTER` / `DWELL_PROGRESS` / `GAZE_LEAVE` / `BUTTON_SELECTED` |
+| `gaze/dwell.py` | 4 · 26BIT0206 | Dwell timer with blink tolerance, sticky button edges and cooldown; `GAZE_ENTER` / `DWELL_PROGRESS` / `GAZE_LEAVE` / `BUTTON_SELECTED`; the blink pattern for EMERGENCY |
 | `gaze/recorder.py`, `gaze/evaluate.py` | 5 · 26BIT0140 | Session recording, cleaning, accuracy and selection-time metrics, charts, report |
 | `gaze/ui/` | all | One window: home → positioning → calibration → board (live camera behind the words) → experiment |
 
@@ -38,23 +38,28 @@ The face model ships in `models/`, so nothing is downloaded.
 
 ```
 python run.py                      # the app
-python run.py --source mouse       # no camera: the mouse plays the gaze (demos, testing)
+python run.py --source mouse       # no camera: the mouse plays the gaze, holding the button = a blink
 python run.py --source tobii       # Tobii Pro SDK tracker (pip install tobii-research)
 python run.py --user U001 --experiment   # straight into calibration + the 3/4/5 s experiment
 python run.py evaluate             # dataset + report from every recorded session
-python -m pytest tests -q          # 28 tests, no camera needed
+python -m pytest tests -q          # 32 tests, no camera needed
 ```
 
-Other options: `--camera 1`, `--points 5`, `--dwell 4`, `--trials 5`, `--windowed`, `--no-speech`.
+Other options: `--camera 1`, `--points 5`, `--dwell 4`, `--trials 5`, `--blinks 3`, `--blink-window 2`, `--windowed`, `--no-speech`.
 
 1. **Home** (operator): the live camera shows whether the face is well placed. Type or pick a user ID, choose the dwell time, then **Start board** or **Run experiment**. A returning user's calibration is reused if the screen size is unchanged. **Recalibrate** forces a new one.
 2. **Positioning**: the camera fills the screen with a face guide and tips ("move closer", "face the screen"). Calibration starts by itself after the position has been good for 2 s, or press Space.
 3. **Calibration** (about 30 s, no keys needed): the user follows a dot with their eyes over 9 points, then 4 check points. The result screen shows each dot and where the gaze landed, with the accuracy in pixels on the check dots. Press Enter to accept or R to repeat.
-4. **Board**: the live camera stays visible behind the words, with eye outlines. Look at a word: the button fills up while the gaze stays on it, and when it is full the word is selected, flashes green and is spoken.
+4. **Board**: 8 words around a clear middle cell. The live camera stays visible behind the words, with eye outlines that turn red while the eyes are closed.
+   - Look at a word: the button fills up while the gaze stays on it, and when it is full the word is selected, flashes green and is spoken.
+   - The **middle cell** shows the user's face and never selects anything, so it is a safe place to rest the eyes. It also shows the blink state (eyes open/closed, blink count, camera fps), flashes on every blink, and warns when the face is lost.
+   - **EMERGENCY**: blink 3 times within 2 seconds, wherever you are looking. The dots in the middle cell count the blinks. The whole screen turns red, a beep sounds and the emergency phrase is spoken every 5 s until a caregiver presses **Space**. Natural blinks (every few seconds) and resting the eyes (closed > 0.8 s) don't count. Change it with `--blinks N --blink-window S`, or turn it off with `--blinks 0`.
+   - The header shows the last message, the clock and the recent message history.
    - Blinks and brief jitter (under 0.3 s) don't reset the timer.
    - A button keeps the gaze until it moves 40 px past its edge, so wobble at the border doesn't restart the timer.
-   - Keys: **3/4/5** dwell time · **C** cursor · **V** camera on/off · **R** recalibrate · **E** experiment · **Esc** home · **F11** fullscreen.
-5. **Experiment**: 3 random targets at each dwell time (3, 4 and 5 s, in random block order). The target is outlined in yellow. A trial ends when a button is selected or after 20 s (timeout). At the end, a summary of accuracy and mean selection time is shown.
+   - Keys: **3/4/5** dwell time · **P** pause (no selections) · **C** cursor · **V** camera on/off · **R** recalibrate · **E** experiment · **Esc** home · **F11** fullscreen.
+   - In mouse mode, holding the left mouse button plays closed eyes, so blinks and EMERGENCY can be tried without a camera.
+5. **Experiment**: 3 random targets (from the 8 board words) at each dwell time (3, 4 and 5 s, in random block order). The target is outlined in yellow. A trial ends when a button is selected or after 20 s (timeout). At the end, a summary of accuracy and mean selection time is shown.
 
 Sit 50–70 cm from the screen with your face lit from the front, and keep the same position after calibrating.
 
@@ -75,6 +80,7 @@ Sit 50–70 cm from the screen with your face lit from the front, and keep the s
 
 The report gives:
 - Selection accuracy and mean selection time per dwell time, per user, and per source (webcam vs Tobii).
+- How many EMERGENCY alarms were raised by blinking (logged in the dataset with `mode = blink`).
 - Data quality per session: face detection %, usable gaze %, blinks per minute.
 - Calibration error per user.
 

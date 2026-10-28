@@ -43,19 +43,23 @@ def test_session_to_report(tmp_path):
     rec.trial(2, 1.0, "WATER", sel, 1.2, 1, False)
     # free use
     play(rec, det, look(50, 50, t + 10, t + 11.5))
+    rec.emergency(t + 20, 3, 1.0)
     rec.save_info(calibration={"accuracy_px": 55.0})
     rec.close()
 
     attempts = pd.read_csv(rec.dir / "attempts.csv")
-    assert list(attempts["selected"]) == ["no", "yes", "yes", "yes"]
-    assert list(attempts["success"]) == ["no", "yes", "no", "yes"]
+    assert list(attempts["selected"]) == ["no", "yes", "yes", "yes", "yes"]
+    assert list(attempts["success"]) == ["no", "yes", "no", "yes", "yes"]
+    assert list(attempts["mode"])[-1] == "blink"
     assert attempts.loc[1, "blink"] == "yes"
 
     report = evaluate.run(sessions, results)
     data = pd.read_csv(results / "final_gaze_dataset.csv")
-    assert list(data.columns) == evaluate.DATASET_COLUMNS and len(data) == 4
+    assert list(data.columns) == evaluate.DATASET_COLUMNS and len(data) == 5
+    assert "EMERGENCY triggered by blinking: 1" in report
     by_dwell = pd.read_csv(results / "summary_by_dwell.csv")
     assert by_dwell.loc[0, "accuracy_pct"] == 50.0
+    assert by_dwell.loc[0, "dwell_attempts"] == 4  # the blink emergency is not a dwell attempt
     assert "50.0% selection accuracy" in report
     assert (results / "evaluation.png").stat().st_size > 10_000
     sessions_csv = pd.read_csv(results / "sessions.csv")

@@ -12,10 +12,14 @@ PROFILE_DIR = DATA_DIR / "profiles"
 SESSION_DIR = DATA_DIR / "sessions"
 RESULTS_DIR = DATA_DIR / "results"
 
-# The communication board, row by row (same 9 words as the Batch 2 GUI).
-BUTTONS = ("WATER", "FOOD", "HELP",
-           "CALL", "EMERGENCY", "MESSAGE",
-           "ENTERTAIN", "SPEAK", "EXIT")
+# The 9 words of the Batch 2 GUI. EMERGENCY is triggered by blinking (see Settings),
+# so the board's middle cell stays clear: the user sees their face there and can rest their eyes on it.
+BUTTONS = ("WATER", "FOOD", "HELP", "CALL", "EMERGENCY", "MESSAGE", "ENTERTAIN", "SPEAK", "EXIT")
+EMERGENCY = "EMERGENCY"
+BOARD = ("WATER", "FOOD", "HELP",
+         "CALL", None, "MESSAGE",
+         "ENTERTAIN", "SPEAK", "EXIT")  # row by row; None = the clear middle cell
+BOARD_BUTTONS = tuple(b for b in BOARD if b)
 
 PHRASES = {
     "WATER": "Please give me some water.",
@@ -51,6 +55,8 @@ class Settings:
     grace_s: float = 0.3              # gaze may leave a button this long (blinks, jitter)
     stick_px: float = 40.0            # a button keeps the gaze until it is this far outside it
     cooldown_s: float = 1.0
+    emergency_blinks: int = 3         # this many blinks ...
+    emergency_window_s: float = 2.0   # ... within this many seconds trigger EMERGENCY (0 blinks = off)
     trials_per_setting: int = 3       # experiment: trials for each of 3 s / 4 s / 5 s
     trial_timeout_s: float = 20.0     # experiment: give up on a target after this long
     speak: bool = True                # read the selected phrase aloud

@@ -95,7 +95,8 @@ def summarise(trials: pd.DataFrame, data: pd.DataFrame, by: list[str]) -> pd.Dat
                           median_selection_time_s=("time_ok", "median"),
                           attempts_per_trial=("attempts", "mean"))
     s["accuracy_pct"] = 100 * s["correct"] / s["trials"]
-    a = data.assign(done=data["selected"].eq("yes")).groupby(by).agg(
+    dwell = data[data["mode"] != "blink"]  # blink-triggered emergencies are not dwell attempts
+    a = dwell.assign(done=dwell["selected"].eq("yes")).groupby(by).agg(
         dwell_attempts=("done", "size"), completed=("done", "sum"))
     s = s.join(a, how="outer")
     s["completion_pct"] = 100 * s["completed"] / s["dwell_attempts"]
@@ -174,7 +175,8 @@ def run(root: Path = SESSION_DIR, out: Path = RESULTS_DIR) -> str:
              f"- Removed as invalid: {counts['invalid']}, duplicates: {counts['duplicates']}",
              f"- Final rows: {counts['final']} (`final_gaze_dataset.csv`); "
              f"{counts['no_gaze_position']} have no average gaze position (tracking lost throughout)",
-             f"- Completed selections: {int(data['selected'].eq('yes').sum())}\n",
+             f"- Completed dwell selections: {int((data['selected'].eq('yes') & data['mode'].ne('blink')).sum())}",
+             f"- EMERGENCY triggered by blinking: {int(data['mode'].eq('blink').sum())}\n",
              "## Sessions and data quality\n",
              _table(sessions.set_index("session_id").drop(columns=["started"], errors="ignore")), ""]
 

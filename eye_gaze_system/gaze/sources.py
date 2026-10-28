@@ -57,7 +57,7 @@ class OneEuroFilter:
 class GazeSource:
     needs_calibration = False
     status = "ready"
-    frame = None  # (BGR image, landmarks, frame number) for sources with a camera
+    frame = None  # (BGR image, landmarks, frame number, blinking) for sources with a camera
     last_raw: dict = {}
 
     def set_mapping(self, model, screen: tuple[int, int]) -> None:
@@ -71,15 +71,19 @@ class GazeSource:
 
 
 class MouseSource(GazeSource):
-    """The mouse pointer plays the gaze: for demos and testing without a camera."""
+    """The mouse pointer plays the gaze, and holding the left button plays closed eyes (a blink).
+    For demos and testing without a camera."""
 
     def __init__(self):
         self.pos: tuple[float, float] | None = None
+        self.closed = False
 
     def push(self, x: float, y: float) -> None:
         self.pos = (x, y)
 
     def poll(self) -> list[GazeSample]:
+        if self.closed:
+            return [GazeSample(time.time(), face=True, blink=True)]
         x, y = self.pos if self.pos else (None, None)
         return [GazeSample(time.time(), x, y, face=True, valid=self.pos is not None)]
 
@@ -110,7 +114,7 @@ class WebcamSource(GazeSource):
         self.tracker = EyeTracker()
         self.model, self.screen = None, (1, 1)
         self.status, self.fps = "starting camera", 0.0
-        self.frame = None          # latest (BGR image, landmarks or None, frame number) for display
+        self.frame = None          # latest (BGR image, landmarks or None, frame number, blinking) for display
         self.last_raw: dict = {}   # latest face measurements, for the positioning guide
         self._recent: deque = deque(maxlen=self.MEDIAN_FRAMES)
         self._fx, self._fy = OneEuroFilter(), OneEuroFilter()
@@ -137,7 +141,7 @@ class WebcamSource(GazeSource):
                 continue
             failures, n = 0, n + 1
             r = self.tracker.process(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
-            self.frame, self.last_raw = (frame, r["points"], n), r["raw"]
+            self.frame, self.last_raw = (frame, r["points"], n, r["blink"]), r["raw"]
 
             features = None
             if r["valid"]:

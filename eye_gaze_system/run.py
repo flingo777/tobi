@@ -2,7 +2,7 @@
 
     python run.py                      # the app (webcam): user -> calibration -> board
     python run.py --experiment         # go straight to the 3/4/5 s experiment after calibration
-    python run.py --source mouse       # no camera: the mouse plays the gaze
+    python run.py --source mouse       # no camera: the mouse plays the gaze, holding the button = a blink
     python run.py --source tobii       # Tobii Pro SDK tracker
     python run.py check                # test camera + eye detection for a few seconds
     python run.py evaluate             # build the final dataset, charts and report
@@ -52,6 +52,8 @@ def main() -> None:
     ap.add_argument("--points", type=int, choices=(5, 9), default=9, help="calibration points")
     ap.add_argument("--experiment", action="store_true", help="start the experiment right away (needs --user)")
     ap.add_argument("--trials", type=int, default=3, help="experiment trials per dwell time")
+    ap.add_argument("--blinks", type=int, default=3, help="quick blinks that trigger EMERGENCY (0 = off)")
+    ap.add_argument("--blink-window", type=float, default=2.0, help="seconds those blinks must fall within")
     ap.add_argument("--windowed", action="store_true")
     ap.add_argument("--no-speech", action="store_true")
     ap.add_argument("--seconds", type=float, default=8, help="duration of `check`")
@@ -59,7 +61,8 @@ def main() -> None:
 
     settings = Settings(user=args.user, camera=args.camera, source=args.source, fullscreen=not args.windowed,
                         calibration_points=args.points, dwell_s=args.dwell, trials_per_setting=args.trials,
-                        speak=not args.no_speech)
+                        speak=not args.no_speech, emergency_blinks=args.blinks,
+                        emergency_window_s=args.blink_window)
     if args.command == "evaluate":
         from gaze.evaluate import run
         print(run())

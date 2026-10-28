@@ -4,7 +4,7 @@ import math
 
 import pytest
 
-from gaze.dwell import BUTTON_SELECTED, GAZE_LEAVE, DwellDetector
+from gaze.dwell import BUTTON_SELECTED, GAZE_LEAVE, BlinkTrigger, DwellDetector
 
 B = {"WATER": (0, 0, 100, 100), "FOOD": (200, 0, 100, 100)}
 
@@ -87,3 +87,37 @@ def test_sticky_edge_keeps_the_dwell_going():
     jitter = [(i * 0.03, 105 if i % 4 < 2 else 95, 50) for i in range(110)]  # wobbles 5 px past the edge
     assert (BUTTON_SELECTED, "WATER") in run(DwellDetector(B, 3, grace_s=0.0, stick_px=20), jitter)
     assert (BUTTON_SELECTED, "WATER") not in run(DwellDetector(B, 3, grace_s=0.0, stick_px=0), jitter)
+
+
+def blink_samples(t0, closed_s=0.12, gap_s=0.4, n=3, dt=1 / 30):
+    """n blinks: eyes closed for closed_s, then open for gap_s."""
+    out, t = [], t0
+    for _ in range(n):
+        out += [(t + i * dt, True) for i in range(int(closed_s / dt))]
+        t += closed_s
+        out += [(t + i * dt, False) for i in range(int(gap_s / dt))]
+        t += gap_s
+    return out
+
+
+def test_three_quick_blinks_trigger_emergency():
+    trig = BlinkTrigger(3, 2.0)
+    fired = [trig.update(c, t)[1] for t, c in blink_samples(0)]
+    assert fired.count(True) == 1 and trig.total == 3
+
+
+def test_natural_blinks_do_not_trigger():
+    trig = BlinkTrigger(3, 2.0)
+    samples = blink_samples(0, gap_s=2.5, n=6)  # one blink every ~2.6 s
+    assert not any(trig.update(c, t)[1] for t, c in samples) and trig.total == 6
+
+
+def test_resting_the_eyes_is_not_a_blink():
+    trig = BlinkTrigger(3, 2.0)
+    samples = blink_samples(0, closed_s=1.5, gap_s=0.2, n=3)
+    assert not any(trig.update(c, t)[1] for t, c in samples) and trig.total == 0
+
+
+def test_blink_trigger_can_be_off():
+    trig = BlinkTrigger(0, 2.0)
+    assert not any(trig.update(c, t)[1] for t, c in blink_samples(0, n=5))

@@ -21,11 +21,15 @@ def bgr(hex_colour: str) -> tuple[int, int, int]:
     return int(h[4:6], 16), int(h[2:4], 16), int(h[0:2], 16)
 
 
-def draw_eyes(img: np.ndarray, pts: np.ndarray) -> None:
-    """Eye outlines and iris circles, as in the Team 2 detection demo."""
+def draw_eyes(img: np.ndarray, pts: np.ndarray, closed: bool = False) -> None:
+    """Eye outlines (red while the eyes are closed) and iris circles, as in the Team 2 detection demo."""
     scale = max(1, img.shape[1] // 640)
+    colour = (80, 80, 255) if closed else (120, 230, 120)
     for contour in EYE_CONTOURS:
-        cv2.polylines(img, [pts[list(contour)].astype(np.int32)], True, (120, 230, 120), scale, cv2.LINE_AA)
+        cv2.polylines(img, [pts[list(contour)].astype(np.int32)], True, colour, 2 * scale if closed else scale,
+                      cv2.LINE_AA)
+    if closed:
+        return
     for ring in IRIS_RINGS:
         r = pts[list(ring)]
         c = r.mean(axis=0)
@@ -76,10 +80,10 @@ class CameraLayer:
         self.canvas.tag_lower(self.item)
 
     def _camera(self, frame, w: int, h: int) -> np.ndarray:
-        image, pts, _ = frame
+        image, pts, _, closed = frame
         if self.eyes and pts is not None:
             image = image.copy()
-            draw_eyes(image, pts)
+            draw_eyes(image, pts, closed)
         ih, iw = image.shape[:2]
         scale = max(w / iw, h / ih)  # fill the screen, crop the overflow
         sw, sh = max(w, round(iw * scale)), max(h, round(ih * scale))
