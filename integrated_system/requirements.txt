@@ -1,0 +1,7 @@
+mediapipe>=0.10.20
+opencv-contrib-python>=4.9  # used by MediaPipe too; do not also install opencv-python
+numpy>=1.26
+pandas>=2.0
+matplotlib>=3.8
+pytest>=8.0
+# Tkinter comes with Python (Windows/Mac installers); on Linux install the "tk" package
