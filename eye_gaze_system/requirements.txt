@@ -1,0 +1,8 @@
+mediapipe>=0.10.20
+opencv-contrib-python>=4.9   # one OpenCV only: do not also install opencv-python
+numpy>=1.26
+pandas>=2.0
+matplotlib>=3.8
+pytest>=8.0
+# optional: tobii-research (Tobii Pro trackers)
+# Tkinter ships with Python on Windows/macOS; on Linux install the "tk" package
