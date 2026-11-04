@@ -56,9 +56,14 @@ class OneEuroFilter:
 
 class GazeSource:
     needs_calibration = False
-    status = "ready"
-    frame = None  # (BGR image, landmarks, frame number, blinking) for sources with a camera
-    last_raw: dict = {}
+
+    def __init__(self) -> None:
+        # Instance state, not shared class state: two sources must never share a dict.
+        self.status = "ready"
+        self.frame = None  # (BGR image, landmarks, frame number, blinking) for sources with a camera
+        self.last_raw: dict = {}
+        self.model = None
+        self.screen = (1, 1)
 
     def set_mapping(self, model, screen: tuple[int, int]) -> None:
         self.model, self.screen = model, screen
@@ -75,6 +80,7 @@ class MouseSource(GazeSource):
     For demos and testing without a camera."""
 
     def __init__(self):
+        super().__init__()
         self.pos: tuple[float, float] | None = None
         self.closed = False
 
@@ -97,9 +103,9 @@ def _fixed_frame_rate(camera: int) -> None:
 
 class WebcamSource(GazeSource):
     needs_calibration = True
-    MEDIAN_FRAMES = 5  # features are median-filtered over this many frames (removes blink/landmark spikes)
 
     def __init__(self, camera: int = 0, size: tuple[int, int] = (1280, 720)):
+        super().__init__()
         from .eyes import EyeTracker  # MediaPipe loads only when the webcam is used
 
         _fixed_frame_rate(camera)
@@ -116,7 +122,6 @@ class WebcamSource(GazeSource):
         self.status, self.fps = "starting camera", 0.0
         self.frame = None          # latest (BGR image, landmarks or None, frame number, blinking) for display
         self.last_raw: dict = {}   # latest face measurements, for the positioning guide
-        self._recent: deque = deque(maxlen=self.MEDIAN_FRAMES)
         self._fx, self._fy = OneEuroFilter(), OneEuroFilter()
         self._samples: deque[GazeSample] = deque(maxlen=1000)
         self._lock = threading.Lock()
@@ -140,33 +145,36 @@ class WebcamSource(GazeSource):
                 time.sleep(0.05 if failures < 40 else 0.5)
                 continue
             failures, n = 0, n + 1
-            r = self.tracker.process(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
-            self.frame, self.last_raw = (frame, r["points"], n, r["blink"]), r["raw"]
-
-            features = None
-            if r["valid"]:
-                self._recent.append(r["features"])
-                features = tuple(np.median(np.array(self._recent), axis=0))
-            elif not r["face"]:
-                self._recent.clear()
-            x = y = None
-            model = self.model
-            if features is not None and model is not None:
-                px, py = model.predict(features)[0]
-                w, h = self.screen
-                x = self._fx(min(max(float(px), 0.0), w - 1.0), t)
-                y = self._fy(min(max(float(py), 0.0), h - 1.0), t)
-            elif not r["face"]:
-                self._fx.reset()
-                self._fy.reset()
-            with self._lock:
-                self._samples.append(GazeSample(t, x, y, r["face"], r["blink"], r["valid"], features, r["raw"]))
-
-            self.status = ("tracking" if r["valid"] else "eyes closed" if r["blink"]
-                           else "eyes not found" if r["face"] else "no face - look at the screen")
+            try:
+                r = self.tracker.process(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+                self.frame, self.last_raw = (frame, r["points"], n, r["blink"]), r["raw"]
+                self._publish(r, t)
+            except Exception as err:  # a bad frame must not kill the capture thread
+                self.status = f"tracking error: {err}"
+                self.tracker.smoother.reset()
+                time.sleep(0.05)
+                continue
             frames += 1
             if t - fps_t0 >= 1.0:
                 self.fps, frames, fps_t0 = frames / (t - fps_t0), 0, t
+
+    def _publish(self, r: dict, t: float) -> None:
+        """Map one detector result to a screen sample (the detector already smoothed the features)."""
+        features = r["features"] if r["valid"] else None
+        x = y = None
+        model = self.model
+        if features is not None and model is not None:
+            px, py = model.predict(features)[0]
+            w, h = self.screen
+            x = self._fx(min(max(float(px), 0.0), w - 1.0), t)
+            y = self._fy(min(max(float(py), 0.0), h - 1.0), t)
+        elif not r["face"]:
+            self._fx.reset()
+            self._fy.reset()
+        with self._lock:
+            self._samples.append(GazeSample(t, x, y, r["face"], r["blink"], r["valid"], features, r["raw"]))
+        self.status = ("tracking" if r["valid"] else "eyes closed" if r["blink"]
+                       else "eyes not found" if r["face"] else "no face - look at the screen")
 
     def poll(self) -> list[GazeSample]:
         with self._lock:
@@ -192,6 +200,7 @@ class TobiiSource(GazeSource):
     """
 
     def __init__(self):
+        super().__init__()
         try:
             import tobii_research as tr
         except ImportError as err:

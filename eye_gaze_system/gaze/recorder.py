@@ -20,8 +20,8 @@ from pathlib import Path
 from .config import SESSION_DIR, GazeSample
 from .dwell import BUTTON_SELECTED, GAZE_ENTER, GAZE_LEAVE, DwellEvent
 
-RAW_COLUMNS = ["iris_x", "iris_y", "open", "ear", "yaw", "pitch", "roll", "face_x", "face_y", "face_scale",
-               "tobii_x", "tobii_y"]
+RAW_COLUMNS = ["iris_x", "iris_y", "open", "eyes", "eye_spread", "ear", "yaw", "pitch", "roll",
+               "face_x", "face_y", "face_scale", "tobii_x", "tobii_y"]
 SAMPLE_COLUMNS = ["t", "phase", "target", "x", "y", "face", "blink", "valid", *RAW_COLUMNS]
 ATTEMPT_COLUMNS = ["user_id", "session_id", "source", "timestamp", "mode", "trial", "dwell_s",
                    "target", "button", "gaze_x", "gaze_y", "fixation_time", "blinks", "blink",
@@ -82,20 +82,26 @@ class SessionRecorder:
               target: str = "") -> None:
         """Feed dwell events; an attempt row is written when gaze leaves or the button is selected."""
         if ev.type == GAZE_ENTER:
-            self._attempt = {"t": ev.t, "button": ev.button, "sx": 0.0, "sy": 0.0, "n": 0, "blinks": 0}
+            self._attempt = {"t": ev.t, "button": ev.button, "sx": 0.0, "sy": 0.0, "n": 0, "blinks": 0,
+                             "dwell_s": dwell_s, "mode": mode, "trial": trial, "target": target}
         elif ev.type in (GAZE_LEAVE, BUTTON_SELECTED) and self._attempt is not None:
-            a, self._attempt = self._attempt, None
-            selected = ev.type == BUTTON_SELECTED
-            success = selected and (mode != "experiment" or ev.button == target)
-            self._attempts.write({
-                "user_id": self.info["user_id"], "session_id": self.session_id, "source": self.info["source"],
-                "timestamp": iso(a["t"]), "mode": mode, "trial": trial, "dwell_s": dwell_s,
-                "target": target, "button": ev.button,
-                "gaze_x": round(a["sx"] / a["n"], 1) if a["n"] else "",
-                "gaze_y": round(a["sy"] / a["n"], 1) if a["n"] else "",
-                "fixation_time": round(ev.fixation_time, 3), "blinks": a["blinks"],
-                "blink": "yes" if a["blinks"] else "no",
-                "selected": "yes" if selected else "no", "success": "yes" if success else "no"})
+            self._write_attempt(ev.fixation_time, selected=ev.type == BUTTON_SELECTED)
+
+    def _write_attempt(self, fixation_time: float, selected: bool) -> None:
+        """Write the open attempt and clear it. Abandoned attempts are kept (selected=False)."""
+        a, self._attempt = self._attempt, None
+        if a is None:
+            return
+        success = selected and (a["mode"] != "experiment" or a["button"] == a["target"])
+        self._attempts.write({
+            "user_id": self.info["user_id"], "session_id": self.session_id, "source": self.info["source"],
+            "timestamp": iso(a["t"]), "mode": a["mode"], "trial": a["trial"], "dwell_s": a["dwell_s"],
+            "target": a["target"], "button": a["button"],
+            "gaze_x": round(a["sx"] / a["n"], 1) if a["n"] else "",
+            "gaze_y": round(a["sy"] / a["n"], 1) if a["n"] else "",
+            "fixation_time": round(fixation_time, 3), "blinks": a["blinks"],
+            "blink": "yes" if a["blinks"] else "no",
+            "selected": "yes" if selected else "no", "success": "yes" if success else "no"})
 
     def emergency(self, t: float, blinks: int, dwell_s: float, trial: int | str = "") -> None:
         """An EMERGENCY triggered by the blink pattern (mode 'blink'; no gaze position involved)."""
@@ -121,6 +127,9 @@ class SessionRecorder:
             f.file.flush()
 
     def close(self) -> None:
+        # A session can end while the user is still dwelling: keep that attempt instead of losing it.
+        if self._attempt is not None:
+            self._write_attempt(max(time.time() - self._attempt["t"], 0.0), selected=False)
         self.save_info(ended=iso(time.time()), duration_s=round(time.time() - self.started, 1))
         for f in (self._samples, self._attempts, self._trials):
             f.file.close()

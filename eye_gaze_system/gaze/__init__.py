@@ -1,6 +1,6 @@
 """Batch 1 eye-gaze communication system.
 
-camera.py       Team 1  26BCB0165  webcam / Tobii / mouse input
+sources.py      Team 1  26BCB0165  webcam / Tobii / mouse input
 eyes.py         Team 2  26BCE0341  face, eye, iris and blink detection
 calibration.py  Team 3  26BME0222  calibration model, accuracy, user profiles
 dwell.py        Team 4  26BIT0206  dwell detection and BUTTON_SELECTED

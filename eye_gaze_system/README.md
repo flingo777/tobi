@@ -11,8 +11,8 @@ This folder is the integrated, final version of the five team modules in this re
 
 | Module | Team | What it does |
 |---|---|---|
-| `gaze/sources.py` | 1 · 26BCB0165 | Webcam 1280×720 at 30 fps in a background thread, Tobii (Pro SDK) and mouse input, feature median filter, One Euro cursor smoothing |
-| `gaze/eyes.py` | 2 · 26BCE0341 | MediaPipe face mesh: iris position against the eye corners, eye openness, blink (EAR, adapts to the user), head pose |
+| `gaze/sources.py` | 1 · 26BCB0165 | Webcam 1280×720 at 30 fps in a background thread, Tobii (Pro SDK) and mouse input, One Euro cursor smoothing |
+| `gaze/eyes.py` | 2 · 26BCE0341 | MediaPipe face mesh: iris position against the eye corners, eye openness, bad-reading rejection, two-eye fusion, blink (EAR per eye, adapts to the user), head pose |
 | `gaze/calibration.py` | 3 · 26BME0222 | 5/9-point calibration, one small linear model per axis chosen by leave-one-dot-out error, held-out accuracy, user profiles |
 | `gaze/dwell.py` | 4 · 26BIT0206 | Dwell timer with blink tolerance, sticky button edges and cooldown; `GAZE_ENTER` / `DWELL_PROGRESS` / `GAZE_LEAVE` / `BUTTON_SELECTED`; the blink pattern for EMERGENCY |
 | `gaze/recorder.py`, `gaze/evaluate.py` | 5 · 26BIT0140 | Session recording, cleaning, accuracy and selection-time metrics, charts, report |
@@ -42,7 +42,7 @@ python run.py --source mouse       # no camera: the mouse plays the gaze, holdin
 python run.py --source tobii       # Tobii Pro SDK tracker (pip install tobii-research)
 python run.py --user U001 --experiment   # straight into calibration + the 3/4/5 s experiment
 python run.py evaluate             # dataset + report from every recorded session
-python -m pytest tests -q          # 32 tests, no camera needed
+python -m pytest tests -q          # 43 tests, no camera needed
 ```
 
 Other options: `--camera 1`, `--points 5`, `--dwell 4`, `--trials 5`, `--blinks 3`, `--blink-window 2`, `--windowed`, `--no-speech`.

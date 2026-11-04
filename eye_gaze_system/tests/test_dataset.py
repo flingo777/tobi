@@ -66,6 +66,16 @@ def test_session_to_report(tmp_path):
     assert sessions_csv.loc[0, "calibration_error_px"] == 55.0
 
 
+def test_closing_a_session_keeps_an_open_attempt(tmp_path):
+    rec = SessionRecorder("U009", "mouse", (300, 100), tmp_path / "sessions")
+    det = DwellDetector(BUTTONS, dwell_s=5.0, grace_s=0.2)
+    play(rec, det, look(50, 50, 1_800_000_000.0, 1_800_000_001.0))  # still dwelling at the end
+    rec.close()
+    attempts = pd.read_csv(rec.dir / "attempts.csv")
+    assert len(attempts) == 1
+    assert attempts.loc[0, "button"] == "WATER" and attempts.loc[0, "selected"] == "no"
+
+
 def test_cleaning_drops_bad_rows():
     a = pd.DataFrame([
         {"user_id": "U1", "button": "WATER", "fixation_time": 3.0, "dwell_s": 3.0, "selected": "yes"},
@@ -76,6 +86,15 @@ def test_cleaning_drops_bad_rows():
     a["user_id"], a["button"] = a["user_id"].fillna("U1"), a["button"]
     data, counts = evaluate.clean_attempts(a)
     assert counts == {"raw": 4, "invalid": 2, "duplicates": 1, "no_gaze_position": 1, "final": 1}
+
+
+def test_cleaning_requires_a_user_id():
+    a = pd.DataFrame([
+        {"user_id": "   ", "button": "WATER", "fixation_time": 3.0, "dwell_s": 3.0, "selected": "yes"},
+        {"user_id": "U1", "button": "WATER", "fixation_time": 3.0, "dwell_s": 3.0, "selected": "yes"},
+    ]).reindex(columns=evaluate.ATTEMPT_COLUMNS)
+    data, counts = evaluate.clean_attempts(a)
+    assert counts["invalid"] == 1 and len(data) == 1
 
 
 def test_no_sessions_is_a_message(tmp_path):

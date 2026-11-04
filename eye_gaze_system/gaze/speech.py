@@ -12,10 +12,13 @@ import sys
 
 def say(text: str) -> None:
     """Start speaking in the background; silently does nothing if no engine is available."""
+    if not text.strip():
+        return
     if sys.platform == "win32":
+        quoted = text.replace("'", "''")  # double single quotes inside a PowerShell string literal
         cmd = ["powershell", "-NoProfile", "-Command",
                "Add-Type -AssemblyName System.Speech; "
-               f"(New-Object System.Speech.Synthesis.SpeechSynthesizer).Speak('{text.replace(chr(39), '')}')"]
+               f"(New-Object System.Speech.Synthesis.SpeechSynthesizer).Speak('{quoted}')"]
     elif sys.platform == "darwin":
         cmd = ["say", text]
     else:

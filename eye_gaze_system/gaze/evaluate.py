@@ -69,7 +69,8 @@ def clean_attempts(a: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
     a = a.copy()
     for col in ("fixation_time", "gaze_x", "gaze_y", "dwell_s"):
         a[col] = pd.to_numeric(a[col], errors="coerce")
-    ok = (a["user_id"].notna() & a["button"].isin(BUTTONS) & a["fixation_time"].ge(0)
+    user = a["user_id"].fillna("").astype(str).str.strip()
+    ok = (user.ne("") & a["button"].isin(BUTTONS) & a["fixation_time"].ge(0)
           & a["dwell_s"].gt(0) & a["selected"].isin(["yes", "no"]))
     counts["invalid"] = int((~ok).sum())
     a = a[ok]
@@ -99,7 +100,8 @@ def summarise(trials: pd.DataFrame, data: pd.DataFrame, by: list[str]) -> pd.Dat
     a = dwell.assign(done=dwell["selected"].eq("yes")).groupby(by).agg(
         dwell_attempts=("done", "size"), completed=("done", "sum"))
     s = s.join(a, how="outer")
-    s["completion_pct"] = 100 * s["completed"] / s["dwell_attempts"]
+    dwell_attempts = s["dwell_attempts"].where(s["dwell_attempts"] > 0)  # avoid 0/0 for a group with no attempts
+    s["completion_pct"] = 100 * s["completed"] / dwell_attempts
     return s.round(2)
 
 
@@ -135,7 +137,8 @@ def plot(by_dwell: pd.DataFrame, by_user: pd.DataFrame, sessions: pd.DataFrame, 
     dwell_labels = [f"{d:g} s" for d in by_dwell.index]
     _bars(axes[0, 0], dwell_labels, by_dwell["accuracy_pct"], "Selection accuracy by dwell time", "%", 105)
     _bars(axes[0, 1], dwell_labels, by_dwell["mean_selection_time_s"], "Mean selection time by dwell time", "s")
-    users = by_user.groupby(level="user_id").apply(lambda g: 100 * g["correct"].sum() / max(g["trials"].sum(), 1))
+    totals = by_user.groupby(level="user_id")[["correct", "trials"]].sum()
+    users = 100 * totals["correct"] / totals["trials"].clip(lower=1)
     _bars(axes[1, 0], list(users.index), list(users.values), "Selection accuracy by user", "%", 105)
     calib = sessions.dropna(subset=["calibration_error_px"]).groupby("user_id")["calibration_error_px"].min()
     if len(calib):
